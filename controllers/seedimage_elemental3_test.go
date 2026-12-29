@@ -190,13 +190,27 @@ var _ = Describe("Elemental 3 seed image", Label("elemental3"), func() {
 })
 
 var _ = Describe("Elemental 3 seed image pieces", Label("elemental3"), func() {
-	It("leaves Elemental 2 seed images as they were", func() {
-		seedImg := &elementalv1.SeedImage{Spec: elementalv1.SeedImageSpec{BaseImage: "http://localhost/e2.iso"}}
+	It("leaves explicit Elemental 2 and raw seed images as they were", func() {
+		seedImg := &elementalv1.SeedImage{Spec: elementalv1.SeedImageSpec{BaseImage: "http://localhost/e2.iso", Installer: elementalv1.InstallerElemental2}}
 		Expect(validateElemental3(seedImg)).To(Succeed())
 		pod := fillBuildImagePod(seedImg, "builder:latest", corev1.PullNever)
-		Expect(pod.Spec.InitContainers[0].Args[0]).To(ContainSubstring(
-			"-map /overlay/reg/livecd-cloud-config.yaml /livecd-cloud-config.yaml -map /overlay/iso-config/cloud-config.yaml /iso-config/cloud-config.yaml"))
+		Expect(pod.Spec.InitContainers[0].Args[0]).To(Equal("curl -Lo /iso/base.iso http://localhost/e2.iso && " +
+			"xorriso -indev /iso/base.iso -outdev /iso/$(ELEMENTAL_OUTPUT_NAME) -map /overlay/reg/livecd-cloud-config.yaml /livecd-cloud-config.yaml -map /overlay/iso-config/cloud-config.yaml /iso-config/cloud-config.yaml -boot_image any replay && " +
+			"rm -rf /iso/base.iso && cd /iso && sha256sum $(ELEMENTAL_OUTPUT_NAME) > $(ELEMENTAL_OUTPUT_NAME).sha256 && cd ../"))
 		Expect(configMapItems(seedImg)).To(HaveLen(3))
+
+		raw := &elementalv1.SeedImage{Spec: elementalv1.SeedImageSpec{BaseImage: "registry.example.test/os:1", Type: elementalv1.TypeRaw}}
+		Expect(configMapItems(raw)).To(HaveLen(3))
+		Expect(fillBuildImagePod(raw, "builder:latest", corev1.PullNever).Spec.InitContainers[0].Args[0]).To(ContainSubstring("build-disk"))
+	})
+
+	It("detects the installer from the base ISO when the SeedImage does not say", func() {
+		seedImg := &elementalv1.SeedImage{Spec: elementalv1.SeedImageSpec{BaseImage: "http://localhost/any.iso"}}
+		cmd := isoBuildCommand(seedImg, "/iso/base.iso")
+		Expect(cmd).To(HavePrefix("if " + elemental3Detect("/iso/base.iso") + "; then "))
+		Expect(cmd).To(ContainSubstring(elemental3XorrisoCommand("/iso/base.iso")))
+		Expect(cmd).To(ContainSubstring("; else " + elemental2XorrisoCommand("/iso/base.iso") + "; fi"))
+		Expect(configMapItems(seedImg)).To(HaveLen(4))
 	})
 
 	It("has a live script that the shell accepts and that installs through the registration", func() {
@@ -214,6 +228,89 @@ var _ = Describe("Elemental 3 seed image pieces", Label("elemental3"), func() {
 		Expect(elemental3LiveSetup).To(ContainSubstring("OnSuccess=reboot.target"))
 		Expect(strings.Count(elemental3LiveSetup, "<< EOF")).To(Equal(strings.Count(elemental3LiveSetup, "\nEOF\n")))
 		Expect(elemental3LiveSetup).ToNot(ContainSubstring("autologin"), "no root shell on the console of a registration medium")
+	})
+})
+
+// The build step run for real with xorriso on small ISOs that have the layout of an Elemental 3 installer medium and
+// of an Elemental 2 ISO.
+var _ = Describe("Elemental 3 seed image build step", Label("elemental3"), func() {
+	var dir, overlay, register, e3iso, e2iso string
+
+	BeforeEach(func() {
+		if _, err := exec.LookPath("xorriso"); err != nil {
+			Skip("xorriso is not installed")
+		}
+		dir = GinkgoT().TempDir()
+		write := func(path, content string, mode os.FileMode) {
+			Expect(os.MkdirAll(filepath.Dir(path), 0755)).To(Succeed())
+			Expect(os.WriteFile(path, []byte(content), mode)).To(Succeed())
+		}
+		write(filepath.Join(dir, "e3", "Install", "install.yaml"), "configScript: /run/initramfs/live/Install/setup.sh\n", 0644)
+		write(filepath.Join(dir, "e3", "LiveOS", "setup.sh"), "#!/bin/bash\n# default auto-installer\n", 0755)
+		write(filepath.Join(dir, "e3", "LiveOS", "squashfs.img"), "not a squashfs", 0644)
+		write(filepath.Join(dir, "e2", "LiveOS", "squashfs.img"), "not a squashfs", 0644)
+		write(filepath.Join(dir, "e2", "iso-config", "README"), "e2", 0644)
+		overlay = filepath.Join(dir, "overlay")
+		write(filepath.Join(overlay, "reg", "livecd-cloud-config.yaml"), "elemental:\n  registration:\n    url: https://rancher.example.test/elemental/registration/x\n", 0644)
+		write(filepath.Join(overlay, "iso-config", "cloud-config.yaml"), "#cloud-config\n", 0644)
+		write(filepath.Join(overlay, elemental3SetupMountPath), elemental3LiveSetup, 0755)
+		register = filepath.Join(dir, "elemental-register")
+		write(register, "#!/bin/sh\necho fake register\n", 0755)
+		e3iso, e2iso = filepath.Join(dir, "e3.iso"), filepath.Join(dir, "e2.iso")
+		for iso, src := range map[string]string{e3iso: "e3", e2iso: "e2"} {
+			out, err := exec.Command("xorriso", "-outdev", iso, "-map", filepath.Join(dir, src), "/").CombinedOutput()
+			Expect(err).ToNot(HaveOccurred(), string(out))
+		}
+	})
+
+	// build runs the build step as the pod would, with the pod's paths pointed at the test directory, and returns the
+	// files of the resulting ISO.
+	build := func(seedImg *elementalv1.SeedImage, base string) string {
+		out := filepath.Join(dir, "out.iso")
+		_ = os.Remove(out)
+		cmd := isoBuildCommand(seedImg, base)
+		cmd = strings.ReplaceAll(cmd, "/iso/$(ELEMENTAL_OUTPUT_NAME)", out)
+		cmd = strings.ReplaceAll(cmd, "/overlay/", overlay+"/")
+		cmd = strings.ReplaceAll(cmd, elemental3RegisterInBuilder, register)
+		log, err := exec.Command("bash", "-c", cmd).CombinedOutput()
+		Expect(err).ToNot(HaveOccurred(), string(log))
+		extracted := filepath.Join(dir, "extracted")
+		Expect(os.RemoveAll(extracted)).To(Succeed())
+		log, err = exec.Command("xorriso", "-osirrox", "on", "-indev", out, "-extract", "/", extracted).CombinedOutput()
+		Expect(err).ToNot(HaveOccurred(), string(log))
+		return extracted
+	}
+
+	expectElemental3 := func(root string) {
+		reg, err := os.ReadFile(filepath.Join(root, "elemental", "registration.yaml"))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(reg)).To(ContainSubstring("registration/x"))
+		setup, err := os.ReadFile(filepath.Join(root, "LiveOS", "setup.sh"))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(setup)).To(Equal(elemental3LiveSetup), "the medium's default auto-installer is replaced")
+		for _, f := range []string{"LiveOS/setup.sh", "elemental/elemental-register"} {
+			info, err := os.Stat(filepath.Join(root, f))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(info.Mode().Perm()&0111).ToNot(BeZero(), "%s stays executable", f)
+		}
+		Expect(filepath.Join(root, "Install", "install.yaml")).To(BeAnExistingFile())
+		Expect(filepath.Join(root, "livecd-cloud-config.yaml")).ToNot(BeAnExistingFile())
+	}
+
+	It("adds the Elemental 3 files when asked to", func() {
+		expectElemental3(build(&elementalv1.SeedImage{Spec: elementalv1.SeedImageSpec{Installer: elementalv1.InstallerElemental3}}, e3iso))
+	})
+
+	It("detects an Elemental 3 installer ISO", func() {
+		expectElemental3(build(&elementalv1.SeedImage{}, e3iso))
+	})
+
+	It("builds an Elemental 2 ISO as before when it detects one", func() {
+		root := build(&elementalv1.SeedImage{}, e2iso)
+		Expect(filepath.Join(root, "livecd-cloud-config.yaml")).To(BeAnExistingFile())
+		Expect(filepath.Join(root, "iso-config", "cloud-config.yaml")).To(BeAnExistingFile())
+		Expect(filepath.Join(root, "elemental")).ToNot(BeAnExistingFile())
+		Expect(filepath.Join(root, "LiveOS", "setup.sh")).ToNot(BeAnExistingFile())
 	})
 })
 

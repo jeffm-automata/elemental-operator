@@ -334,7 +334,7 @@ func (r *SeedImageReconciler) reconcileConfigMapObject(ctx context.Context, seed
 	}
 
 	var elemental3Setup []byte
-	if isElemental3(seedImg) {
+	if mayBeElemental3(seedImg) {
 		elemental3Setup = []byte(elemental3LiveSetup)
 	}
 
@@ -691,7 +691,7 @@ func configMapItems(seedImg *elementalv1.SeedImage) []corev1.KeyToPath {
 		{Key: configMapKeyCloudConfig, Path: "iso-config/cloud-config.yaml"},
 		{Key: configMapKeyResetConfig, Path: "reg/reset-config.yaml"},
 	}
-	if isElemental3(seedImg) {
+	if mayBeElemental3(seedImg) {
 		// xorriso keeps the mode: the live system executes the script.
 		mode := int32(0755)
 		items = append(items, corev1.KeyToPath{Key: configMapKeyElemental3Setup, Path: elemental3SetupMountPath, Mode: &mode})
@@ -756,12 +756,8 @@ func defaultIsoInitContainers(seedImg *elementalv1.SeedImage, buildImg string, p
 	const baseIsoPath = "/iso/base.iso"
 
 	containers := []corev1.Container{}
-	xorrisoCommand := fmt.Sprintf("xorriso -indev %s -outdev /iso/$(ELEMENTAL_OUTPUT_NAME) -map /overlay/reg/livecd-cloud-config.yaml /livecd-cloud-config.yaml -map /overlay/iso-config/cloud-config.yaml /iso-config/cloud-config.yaml -boot_image any replay", baseIsoPath)
-	if isElemental3(seedImg) {
-		xorrisoCommand = elemental3XorrisoCommand(baseIsoPath)
-	}
 	buildCommands := []string{
-		xorrisoCommand,
+		isoBuildCommand(seedImg, baseIsoPath),
 		fmt.Sprintf("rm -rf %s", baseIsoPath),
 	}
 

@@ -95,8 +95,22 @@ EOF
 systemctl enable ` + elemental3InstallUnit + `
 `
 
+// isElemental3 tells whether the SeedImage asks for an Elemental 3 seed image explicitly.
 func isElemental3(seedImg *elementalv1.SeedImage) bool {
 	return seedImg.Spec.Installer == elementalv1.InstallerElemental3
+}
+
+// mayBeElemental3 tells whether the seed image can turn out to be an Elemental 3 one: asked for explicitly, or an
+// ISO whose installer is detected from the base image (installer not set).
+func mayBeElemental3(seedImg *elementalv1.SeedImage) bool {
+	switch seedImg.Spec.Installer {
+	case elementalv1.InstallerElemental3:
+		return true
+	case "":
+		return seedImg.Spec.Type != elementalv1.TypeRaw
+	default:
+		return false
+	}
 }
 
 // validateElemental3 returns why a SeedImage cannot be built for Elemental 3, or nil.
@@ -111,6 +125,35 @@ func validateElemental3(seedImg *elementalv1.SeedImage) error {
 		return fmt.Errorf("installer %s: cloud-config is not applied to an Elemental 3 installer medium; put the configuration into the medium (its butane.yaml) instead", elementalv1.InstallerElemental3)
 	}
 	return nil
+}
+
+// elemental3Detect succeeds when the ISO is an Elemental 3 installer medium: it has the installer's description
+// /Install/install.yaml, which Elemental 2 ISOs do not have.
+func elemental3Detect(baseIsoPath string) string {
+	return fmt.Sprintf("xorriso -indev %s -find /Install -name install.yaml 2>/dev/null | grep -qx \"'/Install/install.yaml'\"", baseIsoPath)
+}
+
+// elemental2XorrisoCommand adds the registration and the cloud-config to an Elemental 2 base ISO (unchanged).
+func elemental2XorrisoCommand(baseIsoPath string) string {
+	return fmt.Sprintf("xorriso -indev %s -outdev /iso/$(ELEMENTAL_OUTPUT_NAME) -map /overlay/reg/livecd-cloud-config.yaml /livecd-cloud-config.yaml -map /overlay/iso-config/cloud-config.yaml /iso-config/cloud-config.yaml -boot_image any replay", baseIsoPath)
+}
+
+// isoBuildCommand returns the build step of an ISO seed image: Elemental 2 or Elemental 3 as the SeedImage says, or,
+// when it says nothing, as detected from the base ISO. So an Elemental 3 installer ISO offered as a base image (for
+// example by an OS channel) builds an Elemental 3 seed image with the unchanged Elemental 2 UI and API.
+func isoBuildCommand(seedImg *elementalv1.SeedImage, baseIsoPath string) string {
+	switch seedImg.Spec.Installer {
+	case elementalv1.InstallerElemental3:
+		return elemental3XorrisoCommand(baseIsoPath)
+	case elementalv1.InstallerElemental2:
+		return elemental2XorrisoCommand(baseIsoPath)
+	}
+	e3 := elemental3XorrisoCommand(baseIsoPath)
+	if len(seedImg.Spec.CloudConfig) > 0 {
+		e3 = "echo 'Elemental 3 installer ISO: the cloud-config of the SeedImage is not applied' && " + e3
+	}
+	return fmt.Sprintf("if %s; then echo 'Elemental 3 installer ISO detected' && %s; else %s; fi",
+		elemental3Detect(baseIsoPath), e3, elemental2XorrisoCommand(baseIsoPath))
 }
 
 // elemental3XorrisoCommand adds the registration, the registration client and the live configuration script to
