@@ -253,7 +253,10 @@ root="${1:-}"
 
 writeFile() {
   target="${root}$1"
-  (umask 077 && mkdir -p "$(dirname "$target")")
+  dir="$(dirname "$target")"
+  # Missing parents as usual (0755); the directory of the file itself root only (0700).
+  (umask 022 && mkdir -p "$(dirname "$dir")")
+  (umask 077 && mkdir -p "$dir")
   tmp="${target}.elemental-tmp"
   rm -f "$tmp"
   (umask 077 && base64 -d > "$tmp")

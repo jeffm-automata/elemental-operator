@@ -119,6 +119,11 @@ var _ = Describe("Elemental 3 installation hook", Label("elemental3"), func() {
 		dirInfo, err := os.Stat(filepath.Join(root, "/var/lib/elemental/registration"))
 		Expect(err).ToNot(HaveOccurred())
 		Expect(dirInfo.Mode().Perm()).To(Equal(os.FileMode(0700)))
+		for _, parent := range []string{"/var/lib/elemental", "/var/lib", "/etc/rancher", "/etc/rancher/elemental"} {
+			info, err := os.Stat(filepath.Join(root, parent))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(info.Mode().Perm()).To(Equal(os.FileMode(0755)), "parents stay traversable: %s", parent)
+		}
 		leftovers, _ := filepath.Glob(filepath.Join(root, "*/*/*/*/*.elemental-tmp"))
 		Expect(leftovers).To(BeEmpty())
 
