@@ -55,15 +55,64 @@ type authClient interface {
 
 var _ Client = (*client)(nil)
 
-type client struct{}
+type client struct {
+	annotations map[string]string
+}
 
-func NewClient() Client {
-	return &client{}
+// ClientOption configures the registration client.
+type ClientOption func(*client)
+
+// WithAnnotations adds annotations that the client sends with every registration (the operator stores them on
+// the MachineInventory with its label prefix). They do not replace the annotations the client computes.
+func WithAnnotations(annotations map[string]string) ClientOption {
+	return func(c *client) {
+		if c.annotations == nil {
+			c.annotations = map[string]string{}
+		}
+		for k, v := range annotations {
+			c.annotations[k] = v
+		}
+	}
+}
+
+func NewClient(opts ...ClientOption) Client {
+	c := &client{}
+	for _, o := range opts {
+		o(c)
+	}
+	return c
+}
+
+// TPMDevices are the device nodes of a TPM 2.0. A machine with none of them cannot register with TPM
+// authentication unless the registration enables TPM emulation.
+var TPMDevices = []string{"/dev/tpmrm0", "/dev/tpm0"}
+
+// ErrNoTPM is returned when TPM authentication is asked for and the machine has no TPM.
+var ErrNoTPM = errors.New("this machine has no TPM 2.0 device (none of " + strings.Join(TPMDevices, ", ") + " exists), " +
+	"so it cannot register with TPM authentication. Enable the TPM (or a virtual TPM for a virtual machine) in " +
+	"the firmware, or, for development and test only, set emulate-tpm: true and emulated-tpm-seed: -1 in the " +
+	"registration's config.elemental.registration")
+
+// checkTPMPresent refuses TPM authentication on a machine without a TPM device, with a message that says what to
+// do, instead of the low-level error of opening a missing device.
+func checkTPMPresent(reg elementalv1.Registration) error {
+	if reg.Auth != "tpm" || reg.EmulateTPM {
+		return nil
+	}
+	for _, dev := range TPMDevices {
+		if _, err := os.Stat(dev); err == nil {
+			return nil
+		}
+	}
+	return ErrNoTPM
 }
 
 // Register attempts to register the machine with the elemental-operator.
 // Registration updates will fetch and apply new labels, and update Machine annotations such as the IP address.
 func (r *client) Register(reg elementalv1.Registration, caCert []byte, state *State) ([]byte, error) {
+	if err := checkTPMPresent(reg); err != nil {
+		return nil, err
+	}
 	auth, err := getAuthenticator(reg, state)
 	if err != nil {
 		return nil, fmt.Errorf("initializing authenticator: %w", err)
@@ -113,7 +162,7 @@ func (r *client) Register(reg elementalv1.Registration, caCert []byte, state *St
 
 	if protoVersion >= MsgAnnotations {
 		log.Info("Send elemental annotations")
-		if err := sendAnnotations(conn, reg); err != nil {
+		if err := sendAnnotations(conn, reg, r.annotations); err != nil {
 			return nil, fmt.Errorf("failed to send dynamic data: %w", err)
 		}
 	}
@@ -299,10 +348,12 @@ func sendSystemData(conn *websocket.Conn, protoVersion MessageType) error {
 	return nil
 }
 
-func sendAnnotations(conn *websocket.Conn, reg elementalv1.Registration) error {
-	data := map[string]string{
-		"reg-version": version.Version,
+func sendAnnotations(conn *websocket.Conn, reg elementalv1.Registration, extra map[string]string) error {
+	data := map[string]string{}
+	for k, v := range extra {
+		data[k] = v
 	}
+	data["reg-version"] = version.Version
 
 	if reg.EmulateTPM {
 		data["auth"] = "emulated-tpm"

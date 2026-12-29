@@ -17,7 +17,9 @@ limitations under the License.
 package tpm
 
 import (
+	"errors"
 	"hash/fnv"
+	"io"
 	"math/rand"
 
 	"github.com/google/uuid"
@@ -31,14 +33,31 @@ import (
 
 type AttestationChannel struct {
 	conn *websocket.Conn
+	// r is the reader of the websocket message being read. A reader (a JSON decoder) may read one message
+	// with several calls of Read; each must continue the same message instead of starting the next one.
+	r io.Reader
 }
 
 func (att *AttestationChannel) Read(p []byte) (int, error) {
-	_, r, err := att.conn.NextReader()
-	if err != nil {
-		return 0, err
+	for {
+		if att.r == nil {
+			_, r, err := att.conn.NextReader()
+			if err != nil {
+				return 0, err
+			}
+			att.r = r
+		}
+		n, err := att.r.Read(p)
+		if errors.Is(err, io.EOF) {
+			// End of this message: the next Read starts the next one.
+			att.r = nil
+			if n == 0 {
+				continue
+			}
+			return n, nil
+		}
+		return n, err
 	}
-	return r.Read(p)
 }
 
 func (att *AttestationChannel) Write(p []byte) (int, error) {
@@ -115,7 +134,7 @@ func (auth *AuthClient) Authenticate(conn *websocket.Conn) error {
 		opts = append(opts, gotpm.WithSeed(auth.seed))
 	}
 
-	return gotpm.Authenticate(auth.ak, &AttestationChannel{conn}, opts...)
+	return gotpm.Authenticate(auth.ak, &AttestationChannel{conn: conn}, opts...)
 }
 
 func (auth *AuthClient) GetName() string {

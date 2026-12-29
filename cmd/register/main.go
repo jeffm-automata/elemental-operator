@@ -45,6 +45,21 @@ const (
 	defaultLiveConfigPath           = "/run/initramfs/live/livecd-cloud-config.yaml"
 	defaultLocalLabelsFile          = "/etc/elemental/labels.yaml"
 	registrationUpdateSuppressTimer = 24 * time.Hour
+
+	// Installers: elemental2 installs with elemental-toolkit (the default), elemental3 with the installer of an
+	// Elemental 3 medium.
+	installerElemental2 = "elemental2"
+	installerElemental3 = "elemental3"
+
+	// Paths on an Elemental 3 installer medium: the registration the seed medium carries, and the state of the
+	// registration while installing.
+	defaultElemental3LiveConfigPath = "/run/initramfs/live/elemental/registration.yaml"
+	defaultElemental3LiveStatePath  = "/run/elemental/registration/state.yaml"
+
+	// InstallerAnnotation is sent by the client and stored by the operator on the MachineInventory with its label
+	// prefix (elemental.cattle.io/installer by default). Its value names the OS the machine was installed with, so
+	// that Elemental 2 selectors and the Elemental 3 inventory provider can tell the machines apart.
+	installerAnnotation = "installer"
 )
 
 var (
@@ -58,6 +73,7 @@ var (
 	statePath        string
 	localLabelsFile  string
 	labels           map[string]string
+	installerName    string
 )
 
 var (
@@ -71,11 +87,20 @@ func main() {
 		log.Warningf("error probing disks: %s", err)
 	}
 
+	var disks []*ghw.Disk
+	if blockInfo != nil {
+		disks = blockInfo.Disks
+	}
 	networkConfigurator := network.NewConfigurator(fs)
-	installer := install.NewInstaller(fs, blockInfo.Disks, networkConfigurator)
+	installers := map[string]install.Installer{
+		installerElemental2: install.NewInstaller(fs, disks, networkConfigurator),
+		installerElemental3: install.NewElemental3Installer(fs, disks),
+	}
 	stateHandler := register.NewFileStateHandler(fs)
-	client := register.NewClient()
-	cmd := newCommand(fs, client, stateHandler, installer)
+	newClient := func(name string) register.Client {
+		return register.NewClient(register.WithAnnotations(map[string]string{installerAnnotation: name}))
+	}
+	cmd := newCommandWith(fs, newClient, stateHandler, installers)
 	cmd.AddCommand(
 		newVersionCommand(),
 		newDumpDataCommand(),
@@ -85,7 +110,11 @@ func main() {
 	}
 }
 
-func newCommand(fs vfs.FS, client register.Client, stateHandler register.StateHandler, installer install.Installer) *cobra.Command { //nolint: gocyclo
+// newCommandWith builds the command with one Installer per installer name; newClient returns the registration
+// client for the chosen installer name.
+func newCommandWith(fs vfs.FS, newClient func(installerName string) register.Client, stateHandler register.StateHandler, installers map[string]install.Installer) *cobra.Command { //nolint: gocyclo
+	var client register.Client
+	var installer install.Installer
 	// Reset config and viper cache
 	cfg = elementalv1.Config{}
 	netCfg := elementalv1.NetworkConfig{}
@@ -95,12 +124,17 @@ func newCommand(fs vfs.FS, client register.Client, stateHandler register.StateHa
 		Use:   "elemental-register",
 		Short: "Elemental register command",
 		Long:  "elemental-register registers a node with the elemental-operator via a config file or flags",
-		RunE: func(_ *cobra.Command, _ []string) error {
+		RunE: func(c *cobra.Command, _ []string) error {
 			// Version subcommand
 			if viper.GetBool("version") {
 				log.Infof("Register version %s, commit %s, commit date %s", version.Version, version.Commit, version.CommitDate)
 				return nil
 			}
+			var err error
+			if installer, err = selectInstaller(c, installers); err != nil {
+				return err
+			}
+			client = newClient(installerName)
 			// Initialize Config
 			if err := initConfig(fs); err != nil {
 				return fmt.Errorf("initializing configuration: %w", err)
@@ -207,7 +241,38 @@ func newCommand(fs vfs.FS, client register.Client, stateHandler register.StateHa
 	cmd.Flags().BoolVar(&disableBootEntry, "disable-boot-entry", false, "Don't create an EFI entry for the system during install/reset")
 	cmd.Flags().StringToStringVar(&labels, "label", nil, "Client-side labels to add to the MachineInventory (key=value pairs)")
 	cmd.Flags().StringVar(&localLabelsFile, "local-labels-file", defaultLocalLabelsFile, "Path to a YAML file containing labels to add to the MachineInventory")
+	cmd.Flags().StringVar(&installerName, "installer", installerElemental2, "OS installer of this machine: elemental2 (elemental-toolkit) or elemental3 (Elemental 3 installer medium)")
 	return cmd
+}
+
+// selectInstaller returns the Installer named by --installer. For elemental3 it also sets the default paths of an
+// Elemental 3 system, unless they were given: the registration of the seed medium and a state in /run when
+// installing, the installed system's registration under /var otherwise.
+func selectInstaller(c *cobra.Command, installers map[string]install.Installer) (install.Installer, error) {
+	inst, ok := installers[installerName]
+	if !ok {
+		return nil, fmt.Errorf("unknown installer '%s' (known: %s, %s)", installerName, installerElemental2, installerElemental3)
+	}
+	if installerName != installerElemental3 {
+		return inst, nil
+	}
+	if cfg.Elemental.Registration.NoToolkit {
+		return nil, errors.New("--no-toolkit is for pre-installed systems and cannot be used with --installer elemental3")
+	}
+	if reset || resetNetwork {
+		return nil, errors.New("reset is not supported with --installer elemental3 yet")
+	}
+	config, state := install.Elemental3RegistrationConfig, install.Elemental3RegistrationState
+	if installation {
+		config, state = defaultElemental3LiveConfigPath, defaultElemental3LiveStatePath
+	}
+	if !c.Flags().Changed("config-path") {
+		configPath = config
+	}
+	if !c.Flags().Changed("state-path") {
+		statePath = state
+	}
+	return inst, nil
 }
 
 func getRegistrationState(stateHandler register.StateHandler, reset bool) (register.State, error) {
@@ -231,7 +296,8 @@ func initConfig(fs vfs.FS) error {
 		log.EnableDebugLogging()
 	}
 	// If we are installing from a live environment, the default config path must be updated
-	if installation && !cfg.Elemental.Registration.NoToolkit {
+	// (the Elemental 3 paths are set by selectInstaller)
+	if installation && !cfg.Elemental.Registration.NoToolkit && installerName != installerElemental3 {
 		configPath = defaultLiveConfigPath
 		statePath = defaultLiveStatePath
 	}
