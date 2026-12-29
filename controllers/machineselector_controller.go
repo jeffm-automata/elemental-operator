@@ -207,6 +207,10 @@ func (r *MachineInventorySelectorReconciler) findAndAdoptInventory(ctx context.C
 		if machineInventories.Items[i].DeletionTimestamp != nil {
 			continue
 		}
+		// Elemental 3 machines are not managed with Elemental 2 plans
+		if isElemental3Inventory(&machineInventories.Items[i]) {
+			continue
+		}
 		if !isAlreadyOwned(&machineInventories.Items[i]) {
 			mInventory = &machineInventories.Items[i]
 			break
