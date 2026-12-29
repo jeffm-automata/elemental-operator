@@ -69,6 +69,13 @@ type SeedImageSpec struct {
 	// for pulling the images required by the seed image builder pod.
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+	// Installer is the OS installer of the machines booted from the seed image.
+	// elemental2 (the default): the base image is an Elemental 2 ISO or OS image, installed with elemental-toolkit.
+	// elemental3: the base image is an Elemental 3 installer ISO (type iso only); the seed image registers the
+	// machine and installs it with the Elemental 3 installer. cloud-config is not applied to it.
+	// +kubebuilder:validation:Enum=elemental2;elemental3
+	// +optional
+	Installer string `json:"installer,omitempty"`
 }
 
 type Platform string
@@ -78,6 +85,11 @@ type SeedImageType string
 const (
 	TypeIso SeedImageType = "iso"
 	TypeRaw SeedImageType = "raw"
+)
+
+const (
+	InstallerElemental2 = "elemental2"
+	InstallerElemental3 = "elemental3"
 )
 
 type BuildContainer struct {

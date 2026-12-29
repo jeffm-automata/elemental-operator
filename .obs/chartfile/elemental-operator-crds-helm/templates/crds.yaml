@@ -4124,6 +4124,16 @@ spec:
                   type: object
                   x-kubernetes-map-type: atomic
                 type: array
+              installer:
+                description: |-
+                  Installer is the OS installer of the machines booted from the seed image.
+                  elemental2 (the default): the base image is an Elemental 2 ISO or OS image, installed with elemental-toolkit.
+                  elemental3: the base image is an Elemental 3 installer ISO (type iso only); the seed image registers the
+                  machine and installs it with the Elemental 3 installer. cloud-config is not applied to it.
+                enum:
+                - elemental2
+                - elemental3
+                type: string
               registrationRef:
                 description: MachineRegistrationRef a reference to the related MachineRegistration.
                 properties:

@@ -61,6 +61,8 @@ const (
 	configMapKeyRegistrationURL = "registration-url"
 	configMapKeyBaseImage       = "base-image"
 	configMapKeyOutputName      = "output-name"
+
+	podAnnotationInstaller = "elemental.cattle.io/installer"
 )
 
 // +kubebuilder:rbac:groups=elemental.cattle.io,resources=seedimages,verbs=get;list;watch;create;update;patch;delete
@@ -158,6 +160,17 @@ func (r *SeedImageReconciler) reconcile(ctx context.Context, seedImg *elementalv
 		return ctrl.Result{}, errMsg
 	}
 
+	if err := validateElemental3(seedImg); err != nil {
+		meta.SetStatusCondition(&seedImg.Status.Conditions, metav1.Condition{
+			Type:    elementalv1.ReadyCondition,
+			Status:  metav1.ConditionFalse,
+			Reason:  elementalv1.InvalidConfigurationReason,
+			Message: err.Error(),
+		})
+		// A spec error: nothing to retry until the spec changes.
+		return ctrl.Result{}, nil
+	}
+
 	if err := r.reconcileBuildImagePod(ctx, seedImg, mRegistration); err != nil {
 		meta.SetStatusCondition(&seedImg.Status.Conditions, metav1.Condition{
 			Type:    elementalv1.ReadyCondition,
@@ -244,7 +257,8 @@ func (r *SeedImageReconciler) reconcileBuildImagePod(ctx context.Context, seedIm
 		}
 
 		// pod is already there and with the right configuration
-		if foundPod.Annotations["elemental.cattle.io/base-image"] == podBaseImg {
+		if foundPod.Annotations["elemental.cattle.io/base-image"] == podBaseImg &&
+			foundPod.Annotations[podAnnotationInstaller] == seedImg.Spec.Installer {
 			return r.updateStatusFromPod(ctx, seedImg, foundPod)
 		}
 
@@ -319,6 +333,11 @@ func (r *SeedImageReconciler) reconcileConfigMapObject(ctx context.Context, seed
 		return fmt.Errorf("failed marshalling cloud-config: %w", err)
 	}
 
+	var elemental3Setup []byte
+	if isElemental3(seedImg) {
+		elemental3Setup = []byte(elemental3LiveSetup)
+	}
+
 	outputName := fmt.Sprintf("%s-%s.%s", mRegistration.Name, time.Now().Format(time.RFC3339), seedImg.Spec.Type)
 
 	if err := r.Get(ctx, types.NamespacedName{
@@ -332,7 +351,8 @@ func (r *SeedImageReconciler) reconcileConfigMapObject(ctx context.Context, seed
 		// ConfigMap is already there...
 		if bytes.Equal(regData, podConfigMap.BinaryData["registration"]) &&
 			bytes.Equal(resetConfig, podConfigMap.BinaryData["reset-config"]) &&
-			bytes.Equal(cloudConfig, podConfigMap.BinaryData["cloud-config"]) {
+			bytes.Equal(cloudConfig, podConfigMap.BinaryData["cloud-config"]) &&
+			bytes.Equal(elemental3Setup, podConfigMap.BinaryData[configMapKeyElemental3Setup]) {
 			logger.V(5).Info("ConfigMap is up-to-date")
 			return nil
 		}
@@ -353,6 +373,9 @@ func (r *SeedImageReconciler) reconcileConfigMapObject(ctx context.Context, seed
 		configMapKeyRegistration: regData,
 		configMapKeyCloudConfig:  cloudConfig,
 		configMapKeyResetConfig:  resetConfig,
+	}
+	if elemental3Setup != nil {
+		binaryData[configMapKeyElemental3Setup] = elemental3Setup
 	}
 
 	data := map[string]string{
@@ -599,6 +622,7 @@ func fillBuildImagePod(seedImg *elementalv1.SeedImage, buildImg string, pullPoli
 			Labels:    map[string]string{"app.kubernetes.io/name": name},
 			Annotations: map[string]string{
 				"elemental.cattle.io/base-image": baseImg,
+				podAnnotationInstaller:           seedImg.Spec.Installer,
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -651,11 +675,7 @@ func fillBuildImagePod(seedImg *elementalv1.SeedImage, buildImg string, pullPoli
 					VolumeSource: corev1.VolumeSource{
 						ConfigMap: &corev1.ConfigMapVolumeSource{
 							LocalObjectReference: corev1.LocalObjectReference{Name: configMap},
-							Items: []corev1.KeyToPath{
-								{Key: configMapKeyRegistration, Path: "reg/livecd-cloud-config.yaml"},
-								{Key: configMapKeyCloudConfig, Path: "iso-config/cloud-config.yaml"},
-								{Key: configMapKeyResetConfig, Path: "reg/reset-config.yaml"},
-							},
+							Items:                configMapItems(seedImg),
 						},
 					},
 				},
@@ -663,6 +683,20 @@ func fillBuildImagePod(seedImg *elementalv1.SeedImage, buildImg string, pullPoli
 		},
 	}
 	return pod
+}
+
+func configMapItems(seedImg *elementalv1.SeedImage) []corev1.KeyToPath {
+	items := []corev1.KeyToPath{
+		{Key: configMapKeyRegistration, Path: "reg/livecd-cloud-config.yaml"},
+		{Key: configMapKeyCloudConfig, Path: "iso-config/cloud-config.yaml"},
+		{Key: configMapKeyResetConfig, Path: "reg/reset-config.yaml"},
+	}
+	if isElemental3(seedImg) {
+		// xorriso keeps the mode: the live system executes the script.
+		mode := int32(0755)
+		items = append(items, corev1.KeyToPath{Key: configMapKeyElemental3Setup, Path: elemental3SetupMountPath, Mode: &mode})
+	}
+	return items
 }
 
 func defaultInitContainers(seedImg *elementalv1.SeedImage, buildImg string, pullPolicy corev1.PullPolicy) []corev1.Container {
@@ -722,8 +756,12 @@ func defaultIsoInitContainers(seedImg *elementalv1.SeedImage, buildImg string, p
 	const baseIsoPath = "/iso/base.iso"
 
 	containers := []corev1.Container{}
+	xorrisoCommand := fmt.Sprintf("xorriso -indev %s -outdev /iso/$(ELEMENTAL_OUTPUT_NAME) -map /overlay/reg/livecd-cloud-config.yaml /livecd-cloud-config.yaml -map /overlay/iso-config/cloud-config.yaml /iso-config/cloud-config.yaml -boot_image any replay", baseIsoPath)
+	if isElemental3(seedImg) {
+		xorrisoCommand = elemental3XorrisoCommand(baseIsoPath)
+	}
 	buildCommands := []string{
-		fmt.Sprintf("xorriso -indev %s -outdev /iso/$(ELEMENTAL_OUTPUT_NAME) -map /overlay/reg/livecd-cloud-config.yaml /livecd-cloud-config.yaml -map /overlay/iso-config/cloud-config.yaml /iso-config/cloud-config.yaml -boot_image any replay", baseIsoPath),
+		xorrisoCommand,
 		fmt.Sprintf("rm -rf %s", baseIsoPath),
 	}
 

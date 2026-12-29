@@ -6,6 +6,28 @@ ENV CGO_ENABLED=0
 RUN go build \
     -o /usr/bin/httpfy httpfy.go
 
+# elemental-register, copied onto Elemental 3 seed images (SeedImage installer elemental3)
+FROM registry.suse.com/bci/golang:1.26 AS build-register
+RUN zypper -n install -l openssl-devel
+WORKDIR /src
+COPY go.mod go.sum /src/
+RUN go mod download
+COPY api /src/api
+COPY controllers /src/controllers
+COPY internal /src/internal
+COPY pkg /src/pkg
+COPY cmd /src/cmd
+ARG TAG=v0.0.0
+ARG COMMIT=""
+ARG COMMITDATE=""
+ENV CGO_ENABLED=1
+RUN go build  \
+    -ldflags "-w -s  \
+    -X github.com/rancher/elemental-operator/pkg/version.Version=$TAG  \
+    -X github.com/rancher/elemental-operator/pkg/version.Commit=$COMMIT  \
+    -X github.com/rancher/elemental-operator/pkg/version.CommitDate=$COMMITDATE"  \
+    -o /usr/sbin/elemental-register ./cmd/register
+
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS base
 RUN mkdir -p /installroot/etc/products.d && \
     cp /etc/products.d/baseproduct /installroot/etc/products.d/ && \
@@ -15,6 +37,7 @@ FROM scratch AS seedimage-builder
 COPY --from=toolkit /usr/bin/elemental /usr/bin/elemental
 COPY --from=base /installroot /
 COPY --from=build /usr/bin/httpfy /usr/bin/httpfy
+COPY --from=build-register /usr/sbin/elemental-register /usr/sbin/elemental-register
 RUN /usr/sbin/update-ca-certificates
 
 ENTRYPOINT ["httpfy"]
