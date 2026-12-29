@@ -18,6 +18,7 @@ package server
 
 import (
 	"encoding/json"
+	"regexp"
 	"testing"
 	"time"
 
@@ -408,4 +409,28 @@ func TestUpdateInventoryAnnotations(t *testing.T) {
 	assert.Equal(t, inventory.Annotations["elemental.cattle.io/Random01"], "alreadyFilled")
 	assert.Equal(t, len(inventory.Annotations["elemental.cattle.io/Random02"]), len("e511d5ca-a765-42f2-82b7-264f37ffb329"))
 	assert.Equal(t, len(inventory.Annotations["elemental.cattle.io/Random03"]), len("my-random-value-12345"))
+}
+
+// A new inventory starts with the registration's annotations as they are; their random templates must still be
+// rendered (they were kept as templates before), and the registration's own map must not change.
+func TestNewInventoryRendersRandomAnnotations(t *testing.T) {
+	registration := &elementalv1.MachineRegistration{
+		Spec: elementalv1.MachineRegistrationSpec{
+			MachineInventoryAnnotations: map[string]string{
+				"elemental.cattle.io/serial": "s-${Random/Hex/8}",
+				"owner":                      "edge-team",
+			},
+		},
+	}
+	inventory := &elementalv1.MachineInventory{}
+	initInventory(inventory, registration)
+	assert.NilError(t, updateInventoryAnnotations(templater.NewTemplater(), inventory, registration))
+	serial := inventory.Annotations["elemental.cattle.io/serial"]
+	assert.Assert(t, regexp.MustCompile("^s-[0-9a-f]{8}$").MatchString(serial), "rendered: %q", serial)
+	assert.Equal(t, inventory.Annotations["owner"], "edge-team")
+	assert.Equal(t, registration.Spec.MachineInventoryAnnotations["elemental.cattle.io/serial"], "s-${Random/Hex/8}")
+
+	// Once rendered, a random annotation is kept at later registrations.
+	assert.NilError(t, updateInventoryAnnotations(templater.NewTemplater(), inventory, registration))
+	assert.Equal(t, inventory.Annotations["elemental.cattle.io/serial"], serial)
 }

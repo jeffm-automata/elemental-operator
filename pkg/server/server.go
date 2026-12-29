@@ -147,7 +147,11 @@ func initInventory(inventory *elementalv1.MachineInventory, registration *elemen
 		inventory.Name = generateInventoryName()
 	}
 	inventory.Namespace = registration.Namespace
-	inventory.Annotations = registration.Spec.MachineInventoryAnnotations
+	// A copy: the inventory's annotations are rendered and extended in place.
+	inventory.Annotations = map[string]string{}
+	for k, v := range registration.Spec.MachineInventoryAnnotations {
+		inventory.Annotations[k] = v
+	}
 
 	// Set the labels later as we may need to do some template decoding and we need
 	// to get data from the client first

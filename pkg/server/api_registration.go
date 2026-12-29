@@ -274,6 +274,7 @@ func (i *InventoryServer) serveLoop(conn *websocket.Conn, inventory *elementalv1
 			if err := updateInventoryWithTemplates(tmpl, inventory, registration); err != nil {
 				return err
 			}
+			annotateElemental3IgnoredSettings(inventory, registration)
 			return i.handleGet(conn, protoVersion, inventory, registration)
 		case register.MsgUpdate:
 			err = i.handleUpdate(conn, protoVersion, inventory)

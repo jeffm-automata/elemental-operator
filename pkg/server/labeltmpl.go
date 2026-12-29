@@ -109,8 +109,9 @@ func updateInventoryAnnotations(tmpl templater.Templater, inv *elementalv1.Machi
 		inv.Annotations = map[string]string{}
 	}
 	for k, v := range reg.Spec.MachineInventoryAnnotations {
-		// Random templated annotations should not be overwritten
-		if invAnnotation, ok := inv.Annotations[k]; ok && invAnnotation != "" {
+		// Random templated annotations should not be overwritten, once rendered (a new inventory starts with the
+		// registration's annotations as they are, i.e. with the template itself, which is not a rendered value)
+		if invAnnotation, ok := inv.Annotations[k]; ok && invAnnotation != "" && invAnnotation != v {
 			if templater.IsRandomLabel(v) {
 				log.Debugf("Random annotation %q is already rendered (%q)", v, invAnnotation)
 				continue

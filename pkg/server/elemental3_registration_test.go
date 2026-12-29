@@ -167,3 +167,149 @@ func TestElemental3RegistrationEndToEnd(t *testing.T) {
 	assert.NilError(t, cl.List(ctx, list))
 	assert.Equal(t, len(list.Items), 2)
 }
+
+// newElemental3TestServer serves the given MachineRegistration as TestElemental3RegistrationEndToEnd does, and
+// returns the fake API client and the registration URL.
+func newElemental3TestServer(t *testing.T, ctx context.Context, spec elementalv1.MachineRegistrationSpec) (client.Client, string) {
+	t.Helper()
+	const (
+		namespace = "fleet-default"
+		regToken  = "e3-registration-token-2"
+	)
+	scheme := runtime.NewScheme()
+	assert.NilError(t, elementalv1.AddToScheme(scheme))
+	assert.NilError(t, clientgoscheme.AddToScheme(scheme))
+	assert.NilError(t, managementv3.AddToScheme(scheme))
+	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
+	for _, obj := range []client.Object{
+		&elementalv1.MachineRegistration{
+			ObjectMeta: metav1.ObjectMeta{Name: "e3-edge", Namespace: namespace},
+			Spec:       spec,
+			Status: elementalv1.MachineRegistrationStatus{
+				ServiceAccountRef: &v1.ObjectReference{Name: "e3-edge", Namespace: namespace},
+				RegistrationURL:   "https://rancher.example.test/elemental/registration/" + regToken,
+				RegistrationToken: regToken,
+				Conditions:        []metav1.Condition{{Type: "Ready", Status: "True"}},
+			},
+		},
+		&v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "e3-edge", Namespace: namespace}},
+		&v1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "e3-edge" + elementalv1.SASecretSuffix, Namespace: namespace},
+			Type:       v1.SecretTypeServiceAccountToken,
+			Data:       map[string][]byte{"token": []byte("e3-fake-service-account-token")},
+		},
+		&managementv3.Setting{ObjectMeta: metav1.ObjectMeta{Name: "server-url"}, Value: "https://rancher.example.test"},
+		&managementv3.Setting{ObjectMeta: metav1.ObjectMeta{Name: "cacerts"}, Value: "cacerts"},
+	} {
+		assert.NilError(t, cl.Create(ctx, obj))
+	}
+	go func() {
+		for ctx.Err() == nil {
+			list := &elementalv1.MachineInventoryList{}
+			if cl.List(ctx, list) == nil {
+				for i := range list.Items {
+					m := &list.Items[i]
+					if len(m.Status.Conditions) == 0 {
+						m.Status.Conditions = []metav1.Condition{{Type: elementalv1.NetworkConfigReady, Status: metav1.ConditionTrue,
+							Reason: "Test", LastTransitionTime: metav1.Now()}}
+						_ = cl.Update(ctx, m)
+					}
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
+	wsServer := httptest.NewServer(New(ctx, cl))
+	t.Cleanup(wsServer.Close)
+	return cl, wsServer.URL + "/elemental/registration/" + regToken
+}
+
+func onlyInventory(t *testing.T, ctx context.Context, cl client.Client) elementalv1.MachineInventory {
+	t.Helper()
+	list := &elementalv1.MachineInventoryList{}
+	assert.NilError(t, cl.List(ctx, list))
+	assert.Equal(t, len(list.Items), 1)
+	return list.Items[0]
+}
+
+// TestElemental3RegistrationTemplatesAndMigration: the labels and annotations of the registration's templates reach
+// the MachineInventory of an Elemental 3 machine; the Elemental 2 settings it ignores are listed on it; an Elemental 2
+// machine reinstalled with Elemental 3 (J-MIGRATE-02) keeps its MachineInventory, name and labels and becomes an
+// Elemental 3 one; and after the deletion that triggers a reset, the machine registers as a new one with the same
+// TPM identity, as an Elemental 2 machine does.
+func TestElemental3RegistrationTemplatesAndMigration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cloudConfig := map[string]runtime.RawExtension{"users": {Raw: []byte(`[{"name":"root","passwd":"x"}]`)}}
+	cl, url := newElemental3TestServer(t, ctx, elementalv1.MachineRegistrationSpec{
+		MachineName:                 "m-${Random/Hex/6}",
+		MachineInventoryLabels:      map[string]string{"site": "lab-a", "batch": "b-${Random/Hex/4}"},
+		MachineInventoryAnnotations: map[string]string{"owner": "edge-team", "serial": "s-${Random/Hex/8}"},
+		Config: elementalv1.Config{
+			CloudConfig: cloudConfig,
+			Elemental: elementalv1.Elemental{
+				Install: elementalv1.Install{Device: "/dev/vda", ISO: "https://example.test/e2.iso"},
+				Reset:   elementalv1.Reset{Enabled: true, ResetPersistent: true, ResetOEM: true, Reboot: true},
+			},
+		},
+	})
+	reg := elementalv1.Registration{URL: url, Auth: "tpm", EmulateTPM: true, EmulatedTPMSeed: 515151, NoSMBIOS: true,
+		Labels: map[string]string{"rack": "r7"}}
+	e2Client := register.NewClient(register.WithAnnotations(map[string]string{"installer": "elemental2"}))
+	e3Client := register.NewClient(register.WithAnnotations(map[string]string{"installer": "elemental3"}))
+
+	// An Elemental 2 machine: nothing is listed as ignored.
+	_, err := e2Client.Register(reg, nil, &register.State{})
+	assert.NilError(t, err)
+	e2inv := onlyInventory(t, ctx, cl)
+	assert.Equal(t, e2inv.Annotations["elemental.cattle.io/installer"], "elemental2")
+	_, listed := e2inv.Annotations["elemental.cattle.io/ignored-settings"]
+	assert.Assert(t, !listed)
+	assert.Equal(t, e2inv.Annotations[elementalv1.MachineInventoryResettableAnnotation], "true")
+	assert.Equal(t, e2inv.Labels["site"], "lab-a")
+	assert.Equal(t, e2inv.Labels["elemental.cattle.io/rack"], "r7", "client-side labels, with the label prefix")
+	assert.Assert(t, len(e2inv.Labels["batch"]) == len("b-")+4, "templated label: %q", e2inv.Labels["batch"])
+	assert.Equal(t, e2inv.Annotations["owner"], "edge-team")
+	assert.Assert(t, len(e2inv.Annotations["serial"]) == len("s-")+8, "templated annotation: %q", e2inv.Annotations["serial"])
+
+	e2inv.CreationTimestamp = metav1.Now()
+	e2inv.Labels["role"] = "worker"
+	assert.NilError(t, cl.Update(ctx, &e2inv))
+
+	// The same machine reinstalled with Elemental 3 (reset into the Elemental 3 installer): empty state, same TPM.
+	data, err := e3Client.Register(reg, nil, &register.State{})
+	assert.NilError(t, err)
+	e3inv := onlyInventory(t, ctx, cl)
+	assert.Equal(t, e3inv.Name, e2inv.Name, "the name, and so the hostname, is kept")
+	assert.Equal(t, e3inv.Spec.TPMHash, e2inv.Spec.TPMHash)
+	assert.Equal(t, e3inv.Labels["role"], "worker", "labels added in between are kept")
+	assert.Equal(t, e3inv.Labels["batch"], e2inv.Labels["batch"], "random templated labels are not rendered again")
+	assert.Equal(t, e3inv.Annotations["serial"], e2inv.Annotations["serial"], "random templated annotations are not rendered again")
+	assert.Equal(t, e3inv.Annotations["elemental.cattle.io/installer"], "elemental3")
+	assert.Equal(t, e3inv.Annotations["elemental.cattle.io/ignored-settings"], "cloud-config, install.iso",
+		"what the Elemental 3 machine ignores is listed; reset.enabled applies")
+	conf := elementalv1.Config{}
+	assert.NilError(t, yaml.Unmarshal(data, &conf))
+	assert.Equal(t, conf.Elemental.SystemAgent.SecretName, e3inv.Name, "the hostname rule's input")
+
+	// Back to Elemental 2 (or a registration without such settings): the list goes away.
+	_, err = e2Client.Register(reg, nil, &register.State{})
+	assert.NilError(t, err)
+	_, listed = onlyInventory(t, ctx, cl).Annotations["elemental.cattle.io/ignored-settings"]
+	assert.Assert(t, !listed)
+	_, err = e3Client.Register(reg, nil, &register.State{})
+	assert.NilError(t, err)
+
+	// The deletion of the MachineInventory resets the machine (reset plan, then the recovery system registers with
+	// an empty state): a new MachineInventory for the same TPM identity.
+	e3inv = onlyInventory(t, ctx, cl)
+	assert.NilError(t, cl.Delete(ctx, &e3inv))
+	_, err = e3Client.Register(reg, nil, &register.State{})
+	assert.NilError(t, err)
+	fresh := onlyInventory(t, ctx, cl)
+	assert.Equal(t, fresh.Spec.TPMHash, e2inv.Spec.TPMHash)
+	assert.Equal(t, fresh.Annotations["elemental.cattle.io/installer"], "elemental3")
+	assert.Equal(t, fresh.Annotations[elementalv1.MachineInventoryResettableAnnotation], "true", "a reset machine can be reset again")
+	_, hasRole := fresh.Labels["role"]
+	assert.Assert(t, !hasRole, "labels set by hand on the deleted MachineInventory are gone, as with Elemental 2")
+}
