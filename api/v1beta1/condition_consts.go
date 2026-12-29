@@ -184,3 +184,19 @@ const (
 	// SeedImageBuildUnknown documents seed image build job in unknown status.
 	SeedImageBuildUnknown = "SeedImageBuildUnknown"
 )
+
+// Machine Inventory conditions of machines installed with Elemental 3
+const (
+	// ConfigurationAppliedCondition tells whether every setting of the MachineRegistration applies to the machine.
+	// Set on the MachineInventories of Elemental 3 machines only: Elemental 2 settings that have no Elemental 3
+	// meaning are ignored, not refused (one MachineRegistration serves Elemental 2 and Elemental 3 machines).
+	ConfigurationAppliedCondition = "ConfigurationApplied"
+
+	// Elemental3SettingsIgnoredReason documents that settings of the MachineRegistration were not applied to an
+	// Elemental 3 machine; the message names them.
+	Elemental3SettingsIgnoredReason = "Elemental3SettingsIgnored"
+
+	// Elemental3SettingsAppliedReason documents that every setting of the MachineRegistration applies to the
+	// Elemental 3 machine.
+	Elemental3SettingsAppliedReason = "Elemental3SettingsApplied"
+)

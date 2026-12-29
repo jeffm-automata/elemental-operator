@@ -151,6 +151,8 @@ func (r *MachineInventoryReconciler) reconcile(ctx context.Context, mInventory *
 		return ctrl.Result{}, nil
 	}
 
+	setElemental3ConfigurationCondition(mInventory)
+
 	if err := r.createPlanSecret(ctx, mInventory); err != nil {
 		meta.SetStatusCondition(&mInventory.Status.Conditions, metav1.Condition{
 			Type:    elementalv1.ReadyCondition,
@@ -271,9 +273,12 @@ func (r *MachineInventoryReconciler) updatePlanSecretWithReset(ctx context.Conte
 	networkNeedsReset := mInventory.Spec.Network.Configurator != network.ConfiguratorNone
 
 	unmanaged, unmanagedFound := mInventory.Annotations[elementalv1.MachineInventoryOSUnmanagedAnnotation]
-	if unmanagedFound && unmanaged == "true" {
+	switch {
+	case isElemental3Inventory(mInventory):
+		checksum, resetPlan, err = r.newElemental3ResetPlan(ctx, networkNeedsReset)
+	case unmanagedFound && unmanaged == "true":
 		checksum, resetPlan, err = r.newUnmanagedResetPlan(ctx)
-	} else {
+	default:
 		checksum, resetPlan, err = r.newResetPlan(ctx, networkNeedsReset)
 	}
 

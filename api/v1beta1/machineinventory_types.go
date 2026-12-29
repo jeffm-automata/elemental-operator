@@ -30,6 +30,10 @@ const (
 	PlanTypeReset                                           = "reset"
 	MachineInventoryResettableAnnotation                    = "elemental.cattle.io/resettable"
 	MachineInventoryOSUnmanagedAnnotation                   = "elemental.cattle.io/os.unmanaged"
+	// MachineInventoryIgnoredSettingsAnnotation (with the registration's label prefix, elemental.cattle.io/ by
+	// default) lists the settings of the MachineRegistration an Elemental 3 machine does not apply, comma separated.
+	// The registration server writes it at every registration of an Elemental 3 machine.
+	MachineInventoryIgnoredSettingsAnnotation = "ignored-settings"
 )
 
 type MachineInventorySpec struct {
