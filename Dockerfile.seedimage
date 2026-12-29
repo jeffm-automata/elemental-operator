@@ -38,6 +38,11 @@ COPY --from=toolkit /usr/bin/elemental /usr/bin/elemental
 COPY --from=base /installroot /
 COPY --from=build /usr/bin/httpfy /usr/bin/httpfy
 COPY --from=build-register /usr/sbin/elemental-register /usr/sbin/elemental-register
+# The system agent (rancher-system-agent, as elemental-system-agent on Elemental 2 systems), copied onto Elemental 3
+# seed images next to elemental-register: the installation hook installs both on the machine.
+ARG SYSTEM_AGENT_VERSION=v0.16.1
+ARG TARGETARCH=amd64
+ADD --chmod=0755 https://github.com/rancher/system-agent/releases/download/${SYSTEM_AGENT_VERSION}/rancher-system-agent-${TARGETARCH} /usr/sbin/elemental-system-agent
 RUN /usr/sbin/update-ca-certificates
 
 ENTRYPOINT ["httpfy"]

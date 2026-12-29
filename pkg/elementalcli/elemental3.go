@@ -41,6 +41,9 @@ type Elemental3Install struct {
 // Elemental3Runner runs the Elemental 3 installer.
 type Elemental3Runner interface {
 	Install(Elemental3Install) error
+	// Reset reinstalls the system from the recovery system it runs in (elemental3ctl reset). Target is not used:
+	// the installer resets the disk the recovery system was booted from.
+	Reset(Elemental3Install) error
 }
 
 func NewElemental3Runner() Elemental3Runner {
@@ -67,8 +70,28 @@ func Elemental3InstallArgs(conf Elemental3Install) []string {
 	return args
 }
 
+// Elemental3ResetArgs returns the command line of an Elemental 3 reset from the recovery system.
+func Elemental3ResetArgs(conf Elemental3Install) []string {
+	args := []string{Elemental3Command}
+	if conf.Debug {
+		args = append(args, "--debug")
+	}
+	args = append(args, "reset")
+	if conf.ConfigScript != "" {
+		args = append(args, "--config", conf.ConfigScript)
+	}
+	return args
+}
+
 func (r *elemental3Runner) Install(conf Elemental3Install) error {
-	args := Elemental3InstallArgs(conf)
+	return run(Elemental3InstallArgs(conf))
+}
+
+func (r *elemental3Runner) Reset(conf Elemental3Install) error {
+	return run(Elemental3ResetArgs(conf))
+}
+
+func run(args []string) error {
 	cmd := exec.Command(Elemental3Command)
 	cmd.Args = args
 	cmd.Env = os.Environ()

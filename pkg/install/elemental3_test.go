@@ -17,6 +17,7 @@ limitations under the License.
 package install
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -41,11 +42,26 @@ import (
 // A made-up token: the tests check it never appears in plain text in the hook.
 const e3TestToken = "e3-test-agent-token-0123456789abcdef"
 
+// Stand-ins for the binaries the hook installs (the running elemental-register and the medium's system agent);
+// bytes a here-document or a text tool would damage.
+const e3TestSelf = "/run/elemental/bin/elemental-register"
+
+var (
+	e3TestSelfContent  = []byte("\x7fELF register\x00\x01\x02\nELEMENTAL_FILE_END\n\xff\xfe" + strings.Repeat("r", 5000))
+	e3TestAgentContent = []byte("\x7fELF agent\x00\r\n#ELEMENTAL_PAYLOAD\n\x80" + strings.Repeat("a", 3000))
+)
+
 type fakeElemental3Runner struct {
-	calls []elementalcli.Elemental3Install
-	hooks [][]byte
-	fs    vfs.FS
-	err   error
+	resets int
+	calls  []elementalcli.Elemental3Install
+	hooks  [][]byte
+	fs     vfs.FS
+	err    error
+}
+
+func (f *fakeElemental3Runner) Reset(conf elementalcli.Elemental3Install) error {
+	f.resets++
+	return f.Install(conf)
 }
 
 func (f *fakeElemental3Runner) Install(conf elementalcli.Elemental3Install) error {
@@ -101,7 +117,7 @@ var _ = Describe("Elemental 3 installation hook", Label("elemental3"), func() {
 			// A line that would end a plain here-document must survive.
 			{Path: "/var/lib/elemental/tricky", Mode: "0640", Content: []byte("ELEMENTAL_FILE_END\n'\"$(id)\n")},
 		}
-		hook, err := RenderElemental3Hook(files, nil)
+		hook, err := RenderElemental3Hook(vfs.OSFS, files, nil)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(string(hook)).ToNot(ContainSubstring(e3TestToken))
 		Expect(string(hook)).ToNot(ContainSubstring("medium's own installation hook"))
@@ -139,7 +155,7 @@ var _ = Describe("Elemental 3 installation hook", Label("elemental3"), func() {
 		chained := []byte("#!/bin/sh\nset -eu\nmkdir -p \"$1/var/lib/rancher\"\necho cluster > \"$1/var/lib/rancher/server.yaml\"\n" +
 			"[ ! -e \"$1/var/lib/elemental/registration/config.yaml\" ]\n")
 		files := []HookFile{{Path: "/var/lib/elemental/registration/config.yaml", Mode: "0600", Content: []byte("reg")}}
-		hook, err := RenderElemental3Hook(files, chained)
+		hook, err := RenderElemental3Hook(vfs.OSFS, files, chained)
 		Expect(err).ToNot(HaveOccurred())
 		root, err := runHook(hook)
 		Expect(err).ToNot(HaveOccurred())
@@ -150,7 +166,7 @@ var _ = Describe("Elemental 3 installation hook", Label("elemental3"), func() {
 		tmpLeft, _ := os.ReadDir(filepath.Join(root, "tmp"))
 		Expect(tmpLeft).To(BeEmpty())
 
-		failing, err := RenderElemental3Hook(files, []byte("#!/bin/sh\nexit 3\n"))
+		failing, err := RenderElemental3Hook(vfs.OSFS, files, []byte("#!/bin/sh\nexit 3\n"))
 		Expect(err).ToNot(HaveOccurred())
 		root, err = runHook(failing)
 		Expect(err).To(HaveOccurred())
@@ -158,11 +174,11 @@ var _ = Describe("Elemental 3 installation hook", Label("elemental3"), func() {
 	})
 
 	It("refuses paths and modes it cannot write safely", func() {
-		_, err := RenderElemental3Hook([]HookFile{{Path: "relative", Mode: "0600"}}, nil)
+		_, err := RenderElemental3Hook(vfs.OSFS, []HookFile{{Path: "relative", Mode: "0600"}}, nil)
 		Expect(err).To(HaveOccurred())
-		_, err = RenderElemental3Hook([]HookFile{{Path: "/a'b", Mode: "0600"}}, nil)
+		_, err = RenderElemental3Hook(vfs.OSFS, []HookFile{{Path: "/a'b", Mode: "0600"}}, nil)
 		Expect(err).To(HaveOccurred())
-		_, err = RenderElemental3Hook([]HookFile{{Path: "/a", Mode: "600; rm"}}, nil)
+		_, err = RenderElemental3Hook(vfs.OSFS, []HookFile{{Path: "/a", Mode: "600; rm"}}, nil)
 		Expect(err).To(HaveOccurred())
 	})
 })
@@ -182,6 +198,9 @@ var _ = Describe("Elemental 3 installer", Label("elemental3"), func() {
 		disks := []*ghw.Disk{{Name: "vda", SizeBytes: 50 * 1024 * 1024 * 1024}, {Name: "sdb", SizeBytes: 8 * 1024 * 1024 * 1024}}
 		inst = NewElemental3Installer(fs, disks).(*elemental3Installer)
 		inst.runner = runner
+		Expect(vfs.MkdirAll(fs, "/run/elemental/bin", 0755)).To(Succeed())
+		Expect(fs.WriteFile(e3TestSelf, e3TestSelfContent, 0755)).To(Succeed())
+		inst.self = e3TestSelf
 	})
 
 	It("installs to the registration's device with the hook, and removes the hook afterwards", func() {
@@ -275,8 +294,7 @@ var _ = Describe("Elemental 3 installer", Label("elemental3"), func() {
 		Expect(os.IsNotExist(err)).To(BeTrue())
 	})
 
-	It("does not reset, reset the network or configure a pre-installed OS", func() {
-		Expect(inst.ResetElemental(e3Config(), register.State{}, elementalv1.NetworkConfig{})).To(MatchError(ErrElemental3Unsupported))
+	It("does not reset the network or configure a pre-installed OS", func() {
 		Expect(inst.ResetElementalNetwork()).To(MatchError(ErrElemental3Unsupported))
 		Expect(inst.WriteLocalSystemAgentConfig(e3Config().Elemental)).To(MatchError(ErrElemental3Unsupported))
 	})
@@ -289,11 +307,210 @@ var _ = Describe("Elemental 3 installer", Label("elemental3"), func() {
 		config.Elemental.Install.PowerOff = true
 		config.Elemental.Install.Snapshotter.Type = "loopdevice"
 		config.Elemental.Reset.Enabled = true
+		config.Elemental.Reset.SystemURI = "oci:example/os:1"
+		config.Elemental.Reset.ResetPersistent = true
+		config.Elemental.Reset.ResetOEM = true
+		config.Elemental.Reset.Reboot = true
 		got := Elemental3UnsupportedSettings(config, elementalv1.NetworkConfig{IPAddresses: map[string]string{"a": "b"}})
 		names := []string{}
 		for _, g := range got {
 			names = append(names, strings.SplitN(g, " ", 2)[0])
 		}
-		Expect(names).To(Equal([]string{"cloud-config", "install.config-urls", "install.poweroff", "install.snapshotter", "network", "reset.enabled"}))
+		// reset.enabled is applied (operator-driven reset from the recovery system); the defaults of the other reset
+		// fields are not reported.
+		Expect(names).To(Equal([]string{"cloud-config", "install.config-urls", "install.poweroff", "install.snapshotter", "network", "reset.system-uri"}))
+
+		// Reset settings of a registration without reset are not reported either.
+		config.Elemental.Reset.Enabled = false
+		Expect(Elemental3UnsupportedSettings(config, elementalv1.NetworkConfig{})).ToNot(ContainElement(HavePrefix("reset.")))
+	})
+})
+
+var _ = Describe("Elemental 3 installed system", Label("elemental3"), func() {
+	var fs *vfst.TestFS
+	var runner *fakeElemental3Runner
+	var inst *elemental3Installer
+
+	BeforeEach(func() {
+		var cleanup func()
+		var err error
+		fs, cleanup, err = vfst.NewTestFS(map[string]interface{}{})
+		Expect(err).ToNot(HaveOccurred())
+		DeferCleanup(cleanup)
+		runner = &fakeElemental3Runner{fs: fs}
+		inst = NewElemental3Installer(fs, []*ghw.Disk{{Name: "vda", SizeBytes: 50 * 1024 * 1024 * 1024}}).(*elemental3Installer)
+		inst.runner = runner
+		Expect(vfs.MkdirAll(fs, "/run/elemental/bin", 0755)).To(Succeed())
+		Expect(fs.WriteFile(e3TestSelf, e3TestSelfContent, 0755)).To(Succeed())
+		inst.self = e3TestSelf
+	})
+
+	withAgentOnMedium := func() {
+		Expect(vfs.MkdirAll(fs, filepath.Dir(Elemental3LiveSystemAgent), 0755)).To(Succeed())
+		Expect(fs.WriteFile(Elemental3LiveSystemAgent, e3TestAgentContent, 0755)).To(Succeed())
+	}
+
+	install := func(config elementalv1.Config) string {
+		config.Elemental.Install.Device = "/dev/vda"
+		Expect(inst.InstallElemental(config, register.State{}, elementalv1.NetworkConfig{})).To(Succeed())
+		root, err := runHook(runner.hooks[len(runner.hooks)-1])
+		Expect(err).ToNot(HaveOccurred())
+		return root
+	}
+
+	expectLink := func(root, path, target string) {
+		GinkgoHelper()
+		got, err := os.Readlink(filepath.Join(root, path))
+		Expect(err).ToNot(HaveOccurred(), path)
+		Expect(got).To(Equal(target))
+	}
+
+	It("installs elemental-register, the medium's system agent and their units, enabled", func() {
+		withAgentOnMedium()
+		root := install(e3Config())
+
+		for path, want := range map[string][]byte{Elemental3RegisterBin: e3TestSelfContent, Elemental3SystemAgentBin: e3TestAgentContent} {
+			got, err := os.ReadFile(filepath.Join(root, path))
+			Expect(err).ToNot(HaveOccurred(), path)
+			Expect(got).To(Equal(want), "binary copied byte for byte: %s", path)
+			info, _ := os.Stat(filepath.Join(root, path))
+			Expect(info.Mode().Perm()).To(Equal(os.FileMode(0755)), path)
+		}
+		binDir, _ := os.Stat(filepath.Join(root, Elemental3BinDir))
+		Expect(binDir.Mode().Perm()).To(Equal(os.FileMode(0755)))
+
+		agentUnit, err := os.ReadFile(filepath.Join(root, "/etc/systemd/system", Elemental3SystemAgentUnit))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(agentUnit)).To(ContainSubstring("ExecStart=/usr/local/bin/elemental-system-agent sentinel"))
+		Expect(string(agentUnit)).To(ContainSubstring("Environment=CATTLE_AGENT_CONFIG=/etc/rancher/elemental/agent/config.yaml"))
+		Expect(string(agentUnit)).To(ContainSubstring("EnvironmentFile=-/etc/rancher/elemental/agent/envs"))
+		regUnit, err := os.ReadFile(filepath.Join(root, "/etc/systemd/system", Elemental3RegisterUnit))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(regUnit)).To(ContainSubstring("ExecStart=/usr/local/bin/elemental-register --debug --installer elemental3\n"),
+			"the update registration reads the registration under /var (the elemental3 default paths)")
+		Expect(filepath.Join(root, "/etc/systemd/system", Elemental3RegisterTimer)).To(BeAnExistingFile())
+		for _, unit := range []string{Elemental3SystemAgentUnit, Elemental3RegisterUnit, Elemental3RegisterTimer, Elemental3HostnameUnit} {
+			info, err := os.Stat(filepath.Join(root, "/etc/systemd/system", unit))
+			Expect(err).ToNot(HaveOccurred(), unit)
+			Expect(info.Mode().Perm()).To(Equal(os.FileMode(0644)), unit)
+		}
+		unitDir, _ := os.Stat(filepath.Join(root, "/etc/systemd/system"))
+		Expect(unitDir.Mode().Perm()).To(Equal(os.FileMode(0755)), "a public file's directory stays readable")
+
+		expectLink(root, "/etc/systemd/system/multi-user.target.wants/"+Elemental3SystemAgentUnit, "/etc/systemd/system/"+Elemental3SystemAgentUnit)
+		expectLink(root, "/etc/systemd/system/timers.target.wants/"+Elemental3RegisterTimer, "/etc/systemd/system/"+Elemental3RegisterTimer)
+		expectLink(root, "/etc/systemd/system/multi-user.target.wants/"+Elemental3HostnameUnit, "/etc/systemd/system/"+Elemental3HostnameUnit)
+
+		// The secrets stay root only next to the public units.
+		info, _ := os.Stat(filepath.Join(root, agentConfDir))
+		Expect(info.Mode().Perm()).To(Equal(os.FileMode(0700)))
+		Expect(string(runner.hooks[0])).ToNot(ContainSubstring(e3TestToken))
+
+		// A second run (a reset runs the hook again) replaces binaries, units and links.
+		Expect(os.WriteFile(filepath.Join(root, Elemental3RegisterBin), []byte("old"), 0755)).To(Succeed())
+		script := filepath.Join(filepath.Dir(root), "hook.sh")
+		out, err := exec.Command("sh", script, root).CombinedOutput()
+		Expect(err).ToNot(HaveOccurred(), string(out))
+		got, _ := os.ReadFile(filepath.Join(root, Elemental3RegisterBin))
+		Expect(got).To(Equal(e3TestSelfContent))
+		expectLink(root, "/etc/systemd/system/multi-user.target.wants/"+Elemental3SystemAgentUnit, "/etc/systemd/system/"+Elemental3SystemAgentUnit)
+	})
+
+	It("installs and registers without a system agent on the medium, and does not enable one", func() {
+		root := install(e3Config())
+		Expect(filepath.Join(root, Elemental3RegisterBin)).To(BeAnExistingFile())
+		Expect(filepath.Join(root, Elemental3SystemAgentBin)).ToNot(BeAnExistingFile())
+		Expect(filepath.Join(root, "/etc/systemd/system", Elemental3SystemAgentUnit)).ToNot(BeAnExistingFile())
+		_, err := os.Lstat(filepath.Join(root, "/etc/systemd/system/multi-user.target.wants", Elemental3SystemAgentUnit))
+		Expect(os.IsNotExist(err)).To(BeTrue())
+	})
+
+	It("sets the MachineInventory name as hostname at first boot unless the medium sets one", func() {
+		root := install(e3Config())
+		unit, err := os.ReadFile(filepath.Join(root, "/etc/systemd/system", Elemental3HostnameUnit))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(unit)).To(ContainSubstring("ExecStart=/usr/bin/hostnamectl set-hostname m-test\n"))
+		Expect(string(unit)).To(ContainSubstring("ConditionPathExists=!/etc/hostname"))
+		Expect(filepath.Join(root, "/etc/hostname")).ToNot(BeAnExistingFile(),
+			"a hostname file in the new system would make a first-boot configuration that writes one fail")
+
+		config := e3Config()
+		config.Elemental.SystemAgent.SecretName = "bad_name;reboot"
+		root = install(config)
+		Expect(filepath.Join(root, "/etc/systemd/system", Elemental3HostnameUnit)).ToNot(BeAnExistingFile())
+	})
+
+	It("accepts as hostname what the registration server makes of a name, and nothing else", func() {
+		for _, name := range []string{"m-0a1b2c", "e3.edge-1", "a", strings.Repeat("a", 63)} {
+			Expect(isValidHostname(name)).To(BeTrue(), name)
+		}
+		for _, name := range []string{"", "-a", "a-", "a..b", "a_b", "a b", "a'b", strings.Repeat("a", 65)} {
+			Expect(isValidHostname(name)).To(BeFalse(), name)
+		}
+	})
+
+	It("refuses a payload source it cannot read", func() {
+		inst.self = "/nowhere/elemental-register"
+		config := e3Config()
+		config.Elemental.Install.Device = "/dev/vda"
+		Expect(inst.InstallElemental(config, register.State{}, elementalv1.NetworkConfig{})).To(MatchError(ContainSubstring("/nowhere/elemental-register")))
+		Expect(runner.calls).To(BeEmpty())
+	})
+
+	It("resets from the recovery system with a new hook that chains the medium's hook, not the old registration", func() {
+		withAgentOnMedium()
+		// The installation: the medium has a hook of its own (Kubernetes image).
+		medium := []byte("#!/bin/sh\nset -eu\nmkdir -p \"$1/var/lib/rancher\"\necho cluster >> \"$1/var/lib/rancher/server.yaml\"\n")
+		Expect(vfs.MkdirAll(fs, "/run/initramfs/live/Install", 0755)).To(Succeed())
+		Expect(fs.WriteFile(Elemental3LiveInstallDesc, []byte("configScript: /run/initramfs/live/Install/setup.sh\n"), 0644)).To(Succeed())
+		Expect(fs.WriteFile("/run/initramfs/live/Install/setup.sh", medium, 0700)).To(Succeed())
+		installRoot := install(e3Config())
+		installHook := runner.hooks[0]
+		Expect(filepath.Join(installRoot, "/var/lib/rancher/server.yaml")).To(BeAnExistingFile())
+
+		// The recovery system: the installer kept the installation's hook as the description's hook.
+		Expect(fs.WriteFile("/run/initramfs/live/Install/setup.sh", installHook, 0700)).To(Succeed())
+		wrapped, ours, err := UnwrapElemental3Hook(installHook)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(ours).To(BeTrue())
+		Expect(wrapped).To(Equal(medium))
+
+		config := e3Config()
+		config.Elemental.SystemAgent.Token = "e3-new-token-after-reset"
+		config.Elemental.SystemAgent.SecretName = "m-new"
+		config.Elemental.Reset.Debug = true
+		Expect(inst.ResetElemental(config, register.State{}, elementalv1.NetworkConfig{})).To(Succeed())
+		Expect(runner.resets).To(Equal(1))
+		Expect(runner.calls[1]).To(Equal(elementalcli.Elemental3Install{ConfigScript: Elemental3HookFile, Debug: true}))
+		Expect(elementalcli.Elemental3ResetArgs(runner.calls[1])).To(Equal([]string{
+			"elemental3ctl", "--debug", "reset", "--config", Elemental3HookFile}))
+		_, err = fs.Stat(Elemental3HookFile)
+		Expect(os.IsNotExist(err)).To(BeTrue())
+
+		resetHook := runner.hooks[1]
+		Expect(bytes.Count(resetHook, []byte(elemental3HookMark))).To(Equal(1), "the old hook is not nested in the new one")
+		root, err := runHook(resetHook)
+		Expect(err).ToNot(HaveOccurred())
+		server, _ := os.ReadFile(filepath.Join(root, "/var/lib/rancher/server.yaml"))
+		Expect(string(server)).To(Equal("cluster\n"), "the medium's hook ran once")
+		conn, err := os.ReadFile(filepath.Join(root, agentStateDir, "elemental_connection.json"))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(conn)).To(ContainSubstring("e3-new-token-after-reset"))
+		Expect(string(conn)).ToNot(ContainSubstring(e3TestToken))
+		Expect(filepath.Join(root, Elemental3SystemAgentBin)).To(BeAnExistingFile())
+		unit, _ := os.ReadFile(filepath.Join(root, "/etc/systemd/system", Elemental3HostnameUnit))
+		Expect(string(unit)).To(ContainSubstring("set-hostname m-new"))
+	})
+
+	It("does not take a foreign hook for its own", func() {
+		_, ours, err := UnwrapElemental3Hook([]byte("#!/bin/sh\n# Written by someone else.\n"))
+		Expect(ours).To(BeFalse())
+		Expect(err).ToNot(HaveOccurred())
+		hook, err := RenderElemental3Hook(vfs.OSFS, []HookFile{{Path: "/a", Mode: "0600", Content: []byte("x")}}, nil)
+		Expect(err).ToNot(HaveOccurred())
+		wrapped, ours, err := UnwrapElemental3Hook(hook)
+		Expect(ours).To(BeTrue())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(wrapped).To(BeNil())
 	})
 })

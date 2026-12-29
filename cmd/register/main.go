@@ -259,11 +259,13 @@ func selectInstaller(c *cobra.Command, installers map[string]install.Installer) 
 	if cfg.Elemental.Registration.NoToolkit {
 		return nil, errors.New("--no-toolkit is for pre-installed systems and cannot be used with --installer elemental3")
 	}
-	if reset || resetNetwork {
-		return nil, errors.New("reset is not supported with --installer elemental3 yet")
+	if resetNetwork {
+		return nil, errors.New("--reset-network is not supported with --installer elemental3: the network configuration comes from the installer medium")
 	}
+	// A reset runs in the recovery system, which is the installer medium the machine was installed from (kept on
+	// its recovery partition with the seed medium's files): it uses the paths of an installation.
 	config, state := install.Elemental3RegistrationConfig, install.Elemental3RegistrationState
-	if installation {
+	if installation || reset {
 		config, state = defaultElemental3LiveConfigPath, defaultElemental3LiveStatePath
 	}
 	if !c.Flags().Changed("config-path") {

@@ -51,16 +51,41 @@ const (
 	// Elemental3HookDir holds the installation hook while the installer runs; it is removed afterwards.
 	Elemental3HookDir  = "/run/elemental/register"
 	Elemental3HookFile = Elemental3HookDir + "/elemental3-install-hook.sh"
+
+	// Elemental3LiveSystemAgent is the system agent the seed medium carries next to elemental-register (the
+	// SeedImage build adds both). The hook installs it, so that the installed system applies the plans of the
+	// operator (MachineInventory plan secret) as an Elemental 2 system does.
+	Elemental3LiveSystemAgent = Elemental3LiveMount + "/elemental/elemental-system-agent"
+
+	// Installed system: binaries in /usr/local/bin (a volume shared by all snapshots, labelled for execution
+	// after the relabel the installer requests for a configuration hook), units in /etc/systemd/system.
+	Elemental3BinDir         = "/usr/local/bin"
+	Elemental3RegisterBin    = Elemental3BinDir + "/elemental-register"
+	Elemental3SystemAgentBin = Elemental3BinDir + "/elemental-system-agent"
+	elemental3UnitDir        = "/etc/systemd/system"
+
+	Elemental3SystemAgentUnit = "elemental-system-agent.service"
+	Elemental3RegisterUnit    = "elemental-register.service"
+	Elemental3RegisterTimer   = "elemental-register.timer"
+	Elemental3HostnameUnit    = "elemental-hostname.service"
+
+	// elemental3HookMark is the first comment line of every hook elemental-register writes. A reset from the
+	// recovery system finds such a hook as the medium's own (the installer kept it on the recovery partition) and
+	// chains the hook it wraps instead of the whole old hook.
+	elemental3HookMark = "# Written by elemental-register."
 )
 
 // ErrElemental3Unsupported is returned for operations that have no Elemental 3 implementation yet.
 var ErrElemental3Unsupported = errors.New("not supported on Elemental 3 systems")
 
-// HookFile is one file the Elemental 3 installation hook writes into the installed system.
+// HookFile is one file the Elemental 3 installation hook writes into the installed system: Content inline, or the
+// local file Source carried as a payload behind the script (binaries), or, with LinkTo, a symbolic link.
 type HookFile struct {
 	Path    string
 	Mode    string
 	Content []byte
+	Source  string
+	LinkTo  string
 }
 
 // NewElemental3Installer returns the Installer of Elemental 3 systems. It installs with the installer of the
@@ -83,6 +108,8 @@ type elemental3Installer struct {
 	disks   []*block.Disk
 	runner  elementalcli.Elemental3Runner
 	helpers *installer
+	// self is the elemental-register binary the hook installs; empty: the running executable.
+	self string
 }
 
 func (i *elemental3Installer) InstallElemental(config elementalv1.Config, state register.State, networkConfig elementalv1.NetworkConfig) error {
@@ -101,6 +128,43 @@ func (i *elemental3Installer) InstallElemental(config elementalv1.Config, state 
 		log.Warningf("Both device and device-selector set, using device-field '%s'", device)
 	}
 
+	if err := i.withHook(config, state, func(hook string) error {
+		return i.runner.Install(elementalcli.Elemental3Install{
+			Target:       device,
+			ConfigScript: hook,
+			Debug:        config.Elemental.Install.Debug,
+		})
+	}); err != nil {
+		return fmt.Errorf("failed to install Elemental 3: %w", err)
+	}
+
+	log.Info("Elemental 3 install completed, please reboot")
+	return nil
+}
+
+// ResetElemental reinstalls the machine from the recovery system it was booted into (elemental3ctl reset), with a
+// new installation hook: elemental-register has registered again with an empty state just before, as an Elemental 2
+// reset does, so the hook carries the new MachineInventory's agent token. The recovery system is the installer
+// medium the machine was installed from, kept on its recovery partition with the seed medium's files, so the
+// registration and the client are the ones of the original seed medium.
+func (i *elemental3Installer) ResetElemental(config elementalv1.Config, state register.State, networkConfig elementalv1.NetworkConfig) error {
+	for _, s := range Elemental3UnsupportedSettings(config, networkConfig) {
+		log.Warningf("Not applied on Elemental 3: %s", s)
+	}
+	if err := i.withHook(config, state, func(hook string) error {
+		return i.runner.Reset(elementalcli.Elemental3Install{
+			ConfigScript: hook,
+			Debug:        config.Elemental.Install.Debug || config.Elemental.Reset.Debug,
+		})
+	}); err != nil {
+		return fmt.Errorf("failed to reset Elemental 3: %w", err)
+	}
+	log.Info("Elemental 3 reset completed, please reboot")
+	return nil
+}
+
+// withHook writes the installation hook, runs the given installer call with its path and removes it again.
+func (i *elemental3Installer) withHook(config elementalv1.Config, state register.State, run func(hook string) error) error {
 	files, err := i.hookFiles(config, state)
 	if err != nil {
 		return err
@@ -109,7 +173,7 @@ func (i *elemental3Installer) InstallElemental(config elementalv1.Config, state 
 	if err != nil {
 		return err
 	}
-	hook, err := RenderElemental3Hook(files, chained)
+	hook, err := RenderElemental3Hook(i.fs, files, chained)
 	if err != nil {
 		return err
 	}
@@ -121,29 +185,17 @@ func (i *elemental3Installer) InstallElemental(config elementalv1.Config, state 
 		return fmt.Errorf("writing installation hook: %w", err)
 	}
 	// The hook holds the system agent token: keep it only while the installer runs. The installer keeps its own
-	// copy on the recovery partition (root only), which a reset runs again.
+	// copy on the recovery partition (root only), which a reset chains (see mediumConfigScript).
 	defer func() {
 		if err := i.fs.Remove(Elemental3HookFile); err != nil && !os.IsNotExist(err) {
 			log.Warningf("removing installation hook: %s", err)
 		}
 	}()
-
-	if err := i.runner.Install(elementalcli.Elemental3Install{
-		Target:       device,
-		ConfigScript: Elemental3HookFile,
-		Debug:        config.Elemental.Install.Debug,
-	}); err != nil {
-		return fmt.Errorf("failed to install Elemental 3: %w", err)
-	}
-
-	log.Info("Elemental 3 install completed, please reboot")
-	return nil
+	return run(Elemental3HookFile)
 }
 
-func (i *elemental3Installer) ResetElemental(_ elementalv1.Config, _ register.State, _ elementalv1.NetworkConfig) error {
-	return fmt.Errorf("reset: %w", ErrElemental3Unsupported)
-}
-
+// ResetElementalNetwork is not supported: the network configuration of an Elemental 3 system comes from its
+// installer medium, not from the registration.
 func (i *elemental3Installer) ResetElementalNetwork() error {
 	return fmt.Errorf("network reset: %w", ErrElemental3Unsupported)
 }
@@ -153,8 +205,9 @@ func (i *elemental3Installer) WriteLocalSystemAgentConfig(_ elementalv1.Elementa
 }
 
 // hookFiles returns the files the installation hook writes: the registration (for later registration updates
-// and a reset), the registration state (TPM emulation seed, first registration time) and the system agent
-// configuration with its token.
+// and a reset), the registration state (TPM emulation seed, first registration time), the system agent
+// configuration with its token, and the pieces that make the installed system manageable by the operator: the
+// registration client and the system agent (from the seed medium) with their units, and the hostname rule.
 func (i *elemental3Installer) hookFiles(config elementalv1.Config, state register.State) ([]HookFile, error) {
 	registration, err := yaml.Marshal(elementalv1.Config{
 		Elemental: elementalv1.Elemental{Registration: config.Elemental.Registration},
@@ -174,18 +227,163 @@ func (i *elemental3Installer) hookFiles(config elementalv1.Config, state registe
 	if err != nil {
 		return nil, fmt.Errorf("getting agent config: %w", err)
 	}
-	return []HookFile{
+	files := []HookFile{
 		{Path: Elemental3RegistrationConfig, Mode: "0600", Content: registration},
 		{Path: Elemental3RegistrationState, Mode: "0600", Content: stateBytes},
 		{Path: filepath.Join(agentStateDir, "elemental_connection.json"), Mode: "0600", Content: connectionInfo},
 		{Path: filepath.Join(agentConfDir, "config.yaml"), Mode: "0600", Content: agentConfig},
 		{Path: filepath.Join(agentConfDir, "envs"), Mode: "0600", Content: i.helpers.getAgentConfigEnvs(config.Elemental)},
-	}, nil
+	}
+	system, err := i.systemFiles(config)
+	if err != nil {
+		return nil, err
+	}
+	return append(files, system...), nil
+}
+
+// systemFiles returns the binaries and units of the installed system. Elemental 3 OS images carry neither the
+// registration client nor the system agent, so the seed medium brings them: elemental-register is the running
+// binary itself, the system agent the one next to it on the medium. Without a system agent on the medium the
+// machine registers and installs, but cannot apply plans (cluster bootstrap, reset): that is logged.
+func (i *elemental3Installer) systemFiles(config elementalv1.Config) ([]HookFile, error) {
+	self, err := i.executable()
+	if err != nil {
+		return nil, fmt.Errorf("finding the elemental-register binary: %w", err)
+	}
+	files := []HookFile{
+		{Path: Elemental3RegisterBin, Mode: "0755", Source: self},
+		{Path: filepath.Join(elemental3UnitDir, Elemental3RegisterUnit), Mode: "0644", Content: []byte(elemental3RegisterUnit)},
+		{Path: filepath.Join(elemental3UnitDir, Elemental3RegisterTimer), Mode: "0644", Content: []byte(elemental3RegisterTimer)},
+		enableUnit("timers.target", Elemental3RegisterTimer),
+	}
+	if _, err := i.fs.Stat(Elemental3LiveSystemAgent); err == nil {
+		files = append(files,
+			HookFile{Path: Elemental3SystemAgentBin, Mode: "0755", Source: Elemental3LiveSystemAgent},
+			HookFile{Path: filepath.Join(elemental3UnitDir, Elemental3SystemAgentUnit), Mode: "0644", Content: []byte(elemental3SystemAgentUnit)},
+			enableUnit("multi-user.target", Elemental3SystemAgentUnit),
+		)
+	} else {
+		log.Warningf("No system agent on the medium (%s): the installed system will not apply the operator's plans", Elemental3LiveSystemAgent)
+	}
+	if name := config.Elemental.SystemAgent.SecretName; name != "" {
+		if !isValidHostname(name) {
+			log.Warningf("MachineInventory name %q is not a valid hostname: the hostname is not set", name)
+		} else {
+			files = append(files,
+				HookFile{Path: filepath.Join(elemental3UnitDir, Elemental3HostnameUnit), Mode: "0644", Content: []byte(elemental3HostnameUnit(name))},
+				enableUnit("multi-user.target", Elemental3HostnameUnit),
+			)
+		}
+	}
+	return files, nil
+}
+
+func (i *elemental3Installer) executable() (string, error) {
+	if i.self != "" {
+		return i.self, nil
+	}
+	return os.Executable()
+}
+
+// enableUnit is what systemctl enable does for a unit with WantedBy=<target>.
+func enableUnit(target, unit string) HookFile {
+	return HookFile{
+		Path:   filepath.Join(elemental3UnitDir, target+".wants", unit),
+		LinkTo: filepath.Join(elemental3UnitDir, unit),
+	}
+}
+
+// isValidHostname tells whether a MachineInventory name can be the machine's hostname: at most 64 characters of
+// letters, digits, '-' and '.', starting and ending with a letter or digit. The registration server already
+// sanitizes names built from the registration's template this way.
+func isValidHostname(name string) bool {
+	if len(name) == 0 || len(name) > 64 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !isHostnameChar(c) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isHostnameChar(c rune) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-'
+}
+
+// The system agent unit: the Elemental 2 system agent (rancher-system-agent) with the configuration the hook
+// writes; it applies the plans of the MachineInventory's plan secret.
+const elemental3SystemAgentUnit = `[Unit]
+Description=Elemental system agent (plans of the Elemental operator)
+Documentation=https://github.com/rancher/system-agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=CATTLE_AGENT_CONFIG=/etc/rancher/elemental/agent/config.yaml
+EnvironmentFile=-/etc/rancher/elemental/agent/envs
+ExecStart=` + Elemental3SystemAgentBin + ` sentinel
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+`
+
+// The update registration: OS and system data of the installed system reach the MachineInventory (annotations,
+// templated labels), as the Elemental 2 elemental-register timer does. It reads the registration under /var.
+const elemental3RegisterUnit = `[Unit]
+Description=Elemental registration update
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=` + Elemental3RegisterBin + ` --debug --installer elemental3
+`
+
+const elemental3RegisterTimer = `[Unit]
+Description=Elemental registration update
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=30min
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target
+`
+
+// elemental3HostnameUnit sets the MachineInventory's name as the hostname at the first boot, the Elemental 2 rule
+// (there the cluster's bootstrap plan sets it). A hostname the medium's own first-boot configuration sets wins:
+// the unit runs only while /etc/hostname does not exist. Not written by the hook, as a hostname file in the new
+// system would make a first-boot configuration that writes it fail.
+func elemental3HostnameUnit(name string) string {
+	return `[Unit]
+Description=Elemental: set the hostname to the MachineInventory name
+ConditionPathExists=!/etc/hostname
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hostnamectl set-hostname ` + name + `
+
+[Install]
+WantedBy=multi-user.target
+`
 }
 
 // mediumConfigScript returns the installation hook the installer medium names in its description (an image
 // built with Kubernetes has one: it writes the cluster configuration), so that the registration hook can run it
-// first instead of replacing it. A medium without one returns nil.
+// first instead of replacing it. A medium without one returns nil. In a recovery system the description names the
+// hook of the installation (elemental-register's), which the installer kept: then the hook it wraps is returned,
+// so that a reset runs the medium's hook once and the old registration files are not written at all.
 func (i *elemental3Installer) mediumConfigScript() ([]byte, error) {
 	data, err := i.fs.ReadFile(Elemental3LiveInstallDesc)
 	if os.IsNotExist(err) {
@@ -207,12 +405,46 @@ func (i *elemental3Installer) mediumConfigScript() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading the medium's installation hook '%s': %w", desc.ConfigScript, err)
 	}
+	if wrapped, ours, err := UnwrapElemental3Hook(script); ours {
+		if err != nil {
+			return nil, fmt.Errorf("reading the hook of the installation '%s': %w", desc.ConfigScript, err)
+		}
+		return wrapped, nil
+	}
 	return script, nil
+}
+
+// UnwrapElemental3Hook tells whether script is a hook elemental-register wrote and, if so, returns the medium's hook
+// it chains (nil when it chains none).
+func UnwrapElemental3Hook(script []byte) ([]byte, bool, error) {
+	text := string(script)
+	if !strings.HasPrefix(text, "#!/bin/sh\n"+elemental3HookMark) {
+		return nil, false, nil
+	}
+	if end := strings.Index(text, "\n"+elemental3PayloadMark+"\n"); end >= 0 {
+		text = text[:end]
+	}
+	const start = "base64 -d > \"$chained\" <<'ELEMENTAL_FILE_END'\n"
+	from := strings.Index(text, start)
+	if from < 0 {
+		return nil, true, nil
+	}
+	rest := text[from+len(start):]
+	to := strings.Index(rest, "\nELEMENTAL_FILE_END\n")
+	if to < 0 {
+		return nil, true, errors.New("unterminated chained hook")
+	}
+	wrapped, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(rest[:to], "\n", ""))
+	if err != nil {
+		return nil, true, fmt.Errorf("decoding chained hook: %w", err)
+	}
+	return wrapped, true, nil
 }
 
 // Elemental3UnsupportedSettings lists the settings of a MachineRegistration that an Elemental 3 installation
 // does not apply. They are Elemental 2 (elemental-toolkit) settings; the Elemental 3 equivalents are part of the
-// installer medium (its configuration directory), not of the registration.
+// installer medium (its configuration directory), not of the registration. They are ignored, not refused: one
+// MachineRegistration serves Elemental 2 and Elemental 3 machines alike (and the Elemental 2 machines it migrates).
 func Elemental3UnsupportedSettings(config elementalv1.Config, networkConfig elementalv1.NetworkConfig) []string {
 	var out []string
 	add := func(set bool, name, why string) {
@@ -233,35 +465,66 @@ func Elemental3UnsupportedSettings(config elementalv1.Config, networkConfig elem
 	add(inst.EjectCD, "install.eject-cd", "elemental-toolkit option")
 	add(inst.DisableBootEntry, "install.disable-boot-entry", "set by the installer medium")
 	add(inst.Snapshotter.Type != "", "install.snapshotter", "Elemental 3 uses btrfs snapshots")
-	add(config.Elemental.Reset.Enabled, "reset.enabled", "reset of Elemental 3 machines is not built yet")
+	reset := config.Elemental.Reset
+	add(reset.Enabled && len(reset.ConfigURLs) > 0, "reset.config-urls", "cloud-init configuration of elemental-toolkit")
+	add(reset.Enabled && reset.SystemURI != "", "reset.system-uri", "a reset reinstalls the recovery system's OS")
+	add(reset.Enabled && reset.PowerOff, "reset.poweroff", "the recovery system reboots after a reset")
 	add(len(networkConfig.Config) > 0 || len(networkConfig.IPAddresses) > 0, "network",
 		"use the medium's network directory")
 	sort.Strings(out)
 	return out
 }
 
+// The payload mark ends the script; binaries follow it byte for byte. The shell never reads past the exit before it.
+const elemental3PayloadMark = "#ELEMENTAL_PAYLOAD"
+
 const elemental3HookTemplate = `#!/bin/sh
-# Written by elemental-register. The Elemental 3 installer runs it inside the new system once the system is
+` + elemental3HookMark + ` The Elemental 3 installer runs it inside the new system once the system is
 # written (the configuration hook of the installation; a reset from the recovery system runs it again). It places
-# the registration of this machine with the Elemental operator and the system agent configuration straight into
-# the installed system, root only, instead of into the first-boot configuration.
+# the registration of this machine with the Elemental operator, the system agent configuration, and the
+# registration client and system agent themselves straight into the installed system, root only where secret,
+# instead of into the first-boot configuration.
 #
 # The optional first argument is a root directory to write under (tests); the installer passes none.
 set -eu
 
 root="${1:-}"
+self="$0"
+# Byte offset of the payload in this file (padded to a fixed width, so that the number does not change the offset).
+payload={{ printf "%-10d" .PayloadOffset }} # payload offset
 
-writeFile() {
+prepare() {
   target="${root}$1"
   dir="$(dirname "$target")"
-  # Missing parents as usual (0755); the directory of the file itself root only (0700).
+  # Missing parents as usual (0755); the directory of the file itself root only (0700) unless the file is public.
   (umask 022 && mkdir -p "$(dirname "$dir")")
-  (umask 077 && mkdir -p "$dir")
+  (umask "$2" && mkdir -p "$dir")
   tmp="${target}.elemental-tmp"
   rm -f "$tmp"
-  (umask 077 && base64 -d > "$tmp")
-  chmod "$2" "$tmp"
+}
+
+finish() {
+  chmod "$1" "$tmp"
   chown 0:0 "$tmp" 2>/dev/null || [ -n "$root" ]
+  mv -f "$tmp" "$target"
+}
+
+writeFile() {
+  prepare "$1" "$3"
+  (umask 077 && base64 -d > "$tmp")
+  finish "$2"
+}
+
+copyPayload() {
+  prepare "$1" 022
+  (umask 077 && tail -c +$((payload + $3 + 1)) "$self" | head -c "$4" > "$tmp")
+  [ "$(wc -c < "$tmp")" -eq "$4" ]
+  finish "$2"
+}
+
+link() {
+  prepare "$1" 022
+  ln -s "$2" "$tmp"
   mv -f "$tmp" "$target"
 }
 {{- if .Chained }}
@@ -278,39 +541,91 @@ rm -f "$chained"
 [ "$rc" -eq 0 ] || exit "$rc"
 {{- end }}
 {{ range .Files }}
-writeFile '{{ .Path }}' {{ .Mode }} <<'ELEMENTAL_FILE_END'
+{{- if .LinkTo }}
+link '{{ .Path }}' '{{ .LinkTo }}'
+{{- else if .Payload }}
+copyPayload '{{ .Path }}' {{ .Mode }} {{ .Offset }} {{ .Length }}
+{{- else }}
+writeFile '{{ .Path }}' {{ .Mode }} {{ .Umask }} <<'ELEMENTAL_FILE_END'
 {{ .Content }}
 ELEMENTAL_FILE_END
+{{- end }}
 {{ end -}}
+exit 0
+` + elemental3PayloadMark + `
 `
 
 var elemental3Hook = template.Must(template.New("hook").Parse(elemental3HookTemplate))
 
-// RenderElemental3Hook renders the installation hook that writes the given files (base64, so that no content can
-// end a here-document) after running the chained hook of the installer medium, if any.
-func RenderElemental3Hook(files []HookFile, chained []byte) ([]byte, error) {
-	type file struct{ Path, Mode, Content string }
+// RenderElemental3Hook renders the installation hook that writes the given files (inline ones base64, so that no
+// content can end a here-document; Source files as a payload behind the script) after running the chained hook of
+// the installer medium, if any.
+func RenderElemental3Hook(fs vfs.FS, files []HookFile, chained []byte) ([]byte, error) {
+	type file struct {
+		Path, Mode, Content, Umask, LinkTo string
+		Payload                            bool
+		Offset, Length                     int64
+	}
 	data := struct {
-		Chained string
-		Files   []file
+		Chained       string
+		Files         []file
+		PayloadOffset int
 	}{}
 	if len(chained) > 0 {
 		data.Chained = wrap76(base64.StdEncoding.EncodeToString(chained))
 	}
+	var payload bytes.Buffer
 	for _, f := range files {
 		if !filepath.IsAbs(f.Path) || strings.ContainsAny(f.Path, "'\n") {
 			return nil, fmt.Errorf("invalid hook file path %q", f.Path)
 		}
+		if f.LinkTo != "" {
+			if !filepath.IsAbs(f.LinkTo) || strings.ContainsAny(f.LinkTo, "'\n") {
+				return nil, fmt.Errorf("invalid link target %q for %s", f.LinkTo, f.Path)
+			}
+			data.Files = append(data.Files, file{Path: f.Path, LinkTo: f.LinkTo})
+			continue
+		}
 		if len(f.Mode) != 4 || strings.Trim(f.Mode, "01234567") != "" {
 			return nil, fmt.Errorf("invalid mode %q for %s", f.Mode, f.Path)
 		}
-		data.Files = append(data.Files, file{Path: f.Path, Mode: f.Mode, Content: wrap76(base64.StdEncoding.EncodeToString(f.Content))})
+		if f.Source != "" {
+			content, err := fs.ReadFile(f.Source)
+			if err != nil {
+				return nil, fmt.Errorf("reading %s for %s: %w", f.Source, f.Path, err)
+			}
+			data.Files = append(data.Files, file{Path: f.Path, Mode: f.Mode, Payload: true,
+				Offset: int64(payload.Len()), Length: int64(len(content))})
+			payload.Write(content)
+			continue
+		}
+		// The directory of a secret file is root only; the directory of a file anyone may read stays traversable.
+		umask := "077"
+		if f.Mode[2:] != "00" {
+			umask = "022"
+		}
+		data.Files = append(data.Files, file{Path: f.Path, Mode: f.Mode, Umask: umask,
+			Content: wrap76(base64.StdEncoding.EncodeToString(f.Content))})
 	}
-	var buf bytes.Buffer
-	if err := elemental3Hook.Execute(&buf, data); err != nil {
-		return nil, fmt.Errorf("rendering installation hook: %w", err)
+	render := func() ([]byte, error) {
+		var buf bytes.Buffer
+		if err := elemental3Hook.Execute(&buf, data); err != nil {
+			return nil, fmt.Errorf("rendering installation hook: %w", err)
+		}
+		return buf.Bytes(), nil
 	}
-	return buf.Bytes(), nil
+	script, err := render()
+	if err != nil {
+		return nil, err
+	}
+	data.PayloadOffset = len(script)
+	if script, err = render(); err != nil {
+		return nil, err
+	}
+	if len(script) != data.PayloadOffset {
+		return nil, errors.New("rendering installation hook: payload offset changed the script length")
+	}
+	return append(script, payload.Bytes()...), nil
 }
 
 func wrap76(s string) string {

@@ -97,6 +97,22 @@ var _ = Describe("elemental-register --installer elemental3", Label("registratio
 		Expect(cmd.Execute()).To(Succeed())
 	})
 
+	It("resets from the recovery system: registers again with an empty state, then resets with the Elemental 3 installer", func() {
+		marshalIntoFile(fs, baseConfigFixture, defaultElemental3LiveConfigPath)
+		empty := register.State{}
+		stateHandler.EXPECT().Init(defaultElemental3LiveStatePath).Return(nil)
+		// No Load: a reset registers as a new machine, as an Elemental 2 reset does (the TPM identity is kept).
+		stateHandler.EXPECT().Save(empty).Return(nil)
+		client.EXPECT().
+			Register(baseConfigFixture.Elemental.Registration, []byte(baseConfigFixture.Elemental.Registration.CACert), &empty).
+			Return(marshalToBytes(alternateConfigFixture), nil)
+		e3.EXPECT().ResetElemental(alternateConfigFixture, empty, elementalv1.NetworkConfig{}).Return(nil)
+
+		cmd.SetArgs([]string{"--reset", "--installer", "elemental3"})
+		Expect(cmd.Execute()).To(Succeed())
+		Expect(clientFor).To(Equal([]string{installerElemental3}))
+	})
+
 	It("keeps paths that are given", func() {
 		marshalIntoFile(fs, baseConfigFixture, "/custom/reg.yaml")
 		state := register.State{}
@@ -127,8 +143,8 @@ var _ = Describe("elemental-register --installer elemental3", Label("registratio
 	It("refuses what Elemental 3 does not support, before registering", func() {
 		for _, args := range [][]string{
 			{"--installer", "elemental3", "--no-toolkit"},
-			{"--installer", "elemental3", "--reset"},
 			{"--installer", "elemental3", "--reset-network"},
+			{"--installer", "elemental3", "--reset", "--install"},
 			{"--installer", "elemental4"},
 		} {
 			cmd = newCommandWith(fs, func(string) register.Client { return client }, stateHandler,

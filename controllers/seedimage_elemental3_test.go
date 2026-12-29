@@ -111,6 +111,7 @@ var _ = Describe("Elemental 3 seed image", Label("elemental3"), func() {
 		Expect(cmd).To(ContainSubstring("curl -Lo /iso/base.iso " + seedImg.Spec.BaseImage))
 		Expect(cmd).To(ContainSubstring("-map /overlay/reg/livecd-cloud-config.yaml /elemental/registration.yaml"))
 		Expect(cmd).To(ContainSubstring("-map /usr/sbin/elemental-register /elemental/elemental-register"))
+		Expect(cmd).To(ContainSubstring("$(test -x /usr/sbin/elemental-system-agent && echo -map /usr/sbin/elemental-system-agent /elemental/elemental-system-agent)"))
 		Expect(cmd).To(ContainSubstring("-map /overlay/e3/setup.sh /LiveOS/setup.sh"))
 		Expect(cmd).ToNot(ContainSubstring("/livecd-cloud-config.yaml -map"), "not the Elemental 2 layout")
 		Expect(cmd).ToNot(ContainSubstring("iso-config/cloud-config.yaml"))
@@ -213,28 +214,128 @@ var _ = Describe("Elemental 3 seed image pieces", Label("elemental3"), func() {
 		Expect(configMapItems(seedImg)).To(HaveLen(4))
 	})
 
-	It("has a live script that the shell accepts and that installs through the registration", func() {
+	It("has a live script that the shell accepts", func() {
 		dir := GinkgoT().TempDir()
 		script := filepath.Join(dir, "setup.sh")
 		Expect(os.WriteFile(script, []byte(elemental3LiveSetup), 0755)).To(Succeed())
 		out, err := exec.Command("sh", "-n", script).CombinedOutput()
 		Expect(err).ToNot(HaveOccurred(), string(out))
-
 		Expect(elemental3LiveSetup).To(HavePrefix("#!/bin/sh\n"))
-		Expect(elemental3LiveSetup).To(ContainSubstring(
-			"ExecStart=/run/elemental/bin/elemental-register --debug --install --installer elemental3 --config-path $live/elemental/registration.yaml"))
-		Expect(elemental3LiveSetup).To(ContainSubstring("systemctl mask elemental-autoinstall.service"))
-		Expect(elemental3LiveSetup).To(ContainSubstring("systemctl enable " + elemental3InstallUnit))
-		Expect(elemental3LiveSetup).To(ContainSubstring("OnSuccess=reboot.target"))
 		Expect(strings.Count(elemental3LiveSetup, "<< EOF")).To(Equal(strings.Count(elemental3LiveSetup, "\nEOF\n")))
 		Expect(elemental3LiveSetup).ToNot(ContainSubstring("autologin"), "no root shell on the console of a registration medium")
 	})
 })
 
-// The build step run for real with xorriso on small ISOs that have the layout of an Elemental 3 installer medium and
-// of an Elemental 2 ISO.
+// The live script run under a test root (ELEMENTAL_TEST_ROOT) with a fake systemctl: on the seed medium it
+// installs through the registration; in the recovery system of an installed machine (the installer keeps the
+// medium there) it installs nothing and resets only on the operator's request.
+var _ = Describe("Elemental 3 live script", Label("elemental3"), func() {
+	var root, fakeBin, systemctlLog string
+
+	BeforeEach(func() {
+		dir := GinkgoT().TempDir()
+		root = filepath.Join(dir, "root")
+		fakeBin = filepath.Join(dir, "fakebin")
+		systemctlLog = filepath.Join(dir, "systemctl.log")
+		for _, d := range []string{"run/initramfs/live/elemental", "proc", "etc/systemd/system"} {
+			Expect(os.MkdirAll(filepath.Join(root, d), 0755)).To(Succeed())
+		}
+		Expect(os.WriteFile(filepath.Join(root, "run/initramfs/live/elemental/elemental-register"), []byte("#!/bin/sh\n"), 0644)).To(Succeed())
+		Expect(os.MkdirAll(fakeBin, 0755)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(fakeBin, "systemctl"), []byte("#!/bin/sh\necho \"$*\" >> "+systemctlLog+"\n"), 0755)).To(Succeed())
+	})
+
+	run := func(cmdline string) {
+		GinkgoHelper()
+		Expect(os.WriteFile(filepath.Join(root, "proc/cmdline"), []byte(cmdline+"\n"), 0644)).To(Succeed())
+		script := filepath.Join(filepath.Dir(root), "setup.sh")
+		Expect(os.WriteFile(script, []byte(elemental3LiveSetup), 0755)).To(Succeed())
+		cmd := exec.Command("sh", script)
+		cmd.Env = append(os.Environ(), "ELEMENTAL_TEST_ROOT="+root, "PATH="+fakeBin+":"+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		Expect(err).ToNot(HaveOccurred(), string(out))
+		info, err := os.Stat(filepath.Join(root, "run/elemental/bin/elemental-register"))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(info.Mode().Perm()).To(Equal(os.FileMode(0755)))
+		link, err := os.Readlink(filepath.Join(root, "run/extensions"))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(link).To(Equal("/run/initramfs/live/extensions"))
+	}
+
+	read := func(path string) string {
+		GinkgoHelper()
+		data, err := os.ReadFile(filepath.Join(root, path))
+		Expect(err).ToNot(HaveOccurred(), path)
+		return string(data)
+	}
+
+	It("installs through the registration on the seed medium", func() {
+		run("BOOT_IMAGE=/boot/kernel root=live:CDLABEL=INSTALLER rd.live.image")
+		unit := read("etc/systemd/system/" + elemental3InstallUnit)
+		Expect(unit).To(ContainSubstring("\nExecStart=/run/elemental/bin/elemental-register --debug --install --installer elemental3 --config-path /run/initramfs/live/elemental/registration.yaml\n"))
+		Expect(unit).To(ContainSubstring("OnSuccess=reboot.target"))
+		Expect(unit).To(ContainSubstring("ConditionPathExists=/run/initramfs/live/elemental/registration.yaml"))
+		Expect(unit).ToNot(ContainSubstring("ExecCondition"))
+		Expect(read("etc/systemd/system/getty@tty1.service.d/override.conf")).To(ContainSubstring("--unit " + elemental3InstallUnit))
+		Expect(filepath.Join(root, "etc/systemd/system", elemental3ResetUnit)).ToNot(BeAnExistingFile())
+		Expect(filepath.Join(root, "run/elemental/bin/elemental-reset-request")).ToNot(BeAnExistingFile())
+		log, _ := os.ReadFile(systemctlLog)
+		Expect(string(log)).To(Equal("mask elemental-autoinstall.service\nenable " + elemental3InstallUnit + "\n"))
+	})
+
+	It("installs nothing in the recovery system and resets only on the operator's request", func() {
+		run("BOOT_IMAGE=/LiveOS/kernel root=live:LABEL=RECOVERY rd.live.image elm.recovery console=ttyS0")
+		Expect(filepath.Join(root, "etc/systemd/system", elemental3InstallUnit)).ToNot(BeAnExistingFile(),
+			"installing from the recovery system fails on the busy disk and would retry for ever")
+		unit := read("etc/systemd/system/" + elemental3ResetUnit)
+		Expect(unit).To(ContainSubstring("\nExecStart=/run/elemental/bin/elemental-register --debug --reset --installer elemental3 --config-path /run/initramfs/live/elemental/registration.yaml\n"))
+		Expect(unit).To(ContainSubstring("\nExecCondition=/run/elemental/bin/elemental-reset-request check\n"))
+		Expect(unit).To(ContainSubstring("\nExecStartPost=/run/elemental/bin/elemental-reset-request clear\n"))
+		Expect(unit).To(ContainSubstring("OnSuccess=reboot.target"))
+		Expect(read("etc/systemd/system/getty@tty1.service.d/override.conf")).To(ContainSubstring("--unit " + elemental3ResetUnit))
+		log, _ := os.ReadFile(systemctlLog)
+		Expect(string(log)).To(Equal("mask elemental-autoinstall.service\nenable "+elemental3ResetUnit+"\n"),
+			"the tool's own reset (elemental-autoinstall) stays masked as well")
+
+		// The request helper, with fake blkid, mount and umount, and the EFI partition as a directory.
+		helper := filepath.Join(root, "run/elemental/bin/elemental-reset-request")
+		info, err := os.Stat(helper)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(info.Mode().Perm()).To(Equal(os.FileMode(0755)))
+		esp := filepath.Join(filepath.Dir(root), "esp")
+		mountLog := filepath.Join(filepath.Dir(root), "mount.log")
+		label := filepath.Join(filepath.Dir(root), "label")
+		Expect(os.WriteFile(filepath.Join(fakeBin, "blkid"), []byte("#!/bin/sh\n[ \"$*\" = \"-L "+elemental3EfiLabel+"\" ] && cat "+label+"\n"), 0755)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(fakeBin, "mount"), []byte("#!/bin/sh\necho \"mount $*\" >> "+mountLog+"\n"), 0755)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(fakeBin, "umount"), []byte("#!/bin/sh\necho \"umount $*\" >> "+mountLog+"\n"), 0755)).To(Succeed())
+		helperRun := func(arg string) error {
+			cmd := exec.Command("sh", helper, arg)
+			cmd.Env = append(os.Environ(), "ELEMENTAL_ESP_MOUNT="+esp, "PATH="+fakeBin+":"+os.Getenv("PATH"))
+			return cmd.Run()
+		}
+
+		Expect(helperRun("check")).ToNot(Succeed(), "no EFI partition: no request")
+		Expect(os.WriteFile(label, []byte("/dev/vda1\n"), 0644)).To(Succeed())
+		Expect(helperRun("check")).ToNot(Succeed(), "no request on the EFI partition: a manual recovery boot")
+		request := filepath.Join(esp, elemental3ResetRequest)
+		Expect(os.MkdirAll(filepath.Dir(request), 0755)).To(Succeed())
+		Expect(os.WriteFile(request, []byte("2026-12-28 00:00:00"), 0600)).To(Succeed())
+		Expect(helperRun("check")).To(Succeed())
+		Expect(request).To(BeAnExistingFile(), "check does not consume the request: a failed reset is retried")
+		Expect(helperRun("clear")).To(Succeed())
+		Expect(request).ToNot(BeAnExistingFile())
+		Expect(helperRun("check")).ToNot(Succeed())
+		log, _ = os.ReadFile(mountLog)
+		Expect(string(log)).To(Equal(strings.Join([]string{
+			"mount -o ro /dev/vda1 " + esp, "umount " + esp,
+			"mount -o ro /dev/vda1 " + esp, "umount " + esp,
+			"mount -o rw /dev/vda1 " + esp, "umount " + esp,
+			"mount -o ro /dev/vda1 " + esp, "umount " + esp, ""}, "\n")))
+	})
+})
+
 var _ = Describe("Elemental 3 seed image build step", Label("elemental3"), func() {
-	var dir, overlay, register, e3iso, e2iso string
+	var dir, overlay, register, agent, e3iso, e2iso string
 
 	BeforeEach(func() {
 		if _, err := exec.LookPath("xorriso"); err != nil {
@@ -256,6 +357,8 @@ var _ = Describe("Elemental 3 seed image build step", Label("elemental3"), func(
 		write(filepath.Join(overlay, elemental3SetupMountPath), elemental3LiveSetup, 0755)
 		register = filepath.Join(dir, "elemental-register")
 		write(register, "#!/bin/sh\necho fake register\n", 0755)
+		agent = filepath.Join(dir, "elemental-system-agent")
+		write(agent, "#!/bin/sh\necho fake agent\n", 0755)
 		e3iso, e2iso = filepath.Join(dir, "e3.iso"), filepath.Join(dir, "e2.iso")
 		for iso, src := range map[string]string{e3iso: "e3", e2iso: "e2"} {
 			out, err := exec.Command("xorriso", "-outdev", iso, "-map", filepath.Join(dir, src), "/").CombinedOutput()
@@ -272,6 +375,7 @@ var _ = Describe("Elemental 3 seed image build step", Label("elemental3"), func(
 		cmd = strings.ReplaceAll(cmd, "/iso/$(ELEMENTAL_OUTPUT_NAME)", out)
 		cmd = strings.ReplaceAll(cmd, "/overlay/", overlay+"/")
 		cmd = strings.ReplaceAll(cmd, elemental3RegisterInBuilder, register)
+		cmd = strings.ReplaceAll(cmd, elemental3AgentInBuilder, agent)
 		log, err := exec.Command("bash", "-c", cmd).CombinedOutput()
 		Expect(err).ToNot(HaveOccurred(), string(log))
 		extracted := filepath.Join(dir, "extracted")
@@ -288,7 +392,7 @@ var _ = Describe("Elemental 3 seed image build step", Label("elemental3"), func(
 		setup, err := os.ReadFile(filepath.Join(root, "LiveOS", "setup.sh"))
 		Expect(err).ToNot(HaveOccurred())
 		Expect(string(setup)).To(Equal(elemental3LiveSetup), "the medium's default auto-installer is replaced")
-		for _, f := range []string{"LiveOS/setup.sh", "elemental/elemental-register"} {
+		for _, f := range []string{"LiveOS/setup.sh", "elemental/elemental-register", "elemental/elemental-system-agent"} {
 			info, err := os.Stat(filepath.Join(root, f))
 			Expect(err).ToNot(HaveOccurred())
 			Expect(info.Mode().Perm()&0111).ToNot(BeZero(), "%s stays executable", f)
@@ -303,6 +407,13 @@ var _ = Describe("Elemental 3 seed image build step", Label("elemental3"), func(
 
 	It("detects an Elemental 3 installer ISO", func() {
 		expectElemental3(build(&elementalv1.SeedImage{}, e3iso))
+	})
+
+	It("builds without the system agent when the builder image has none", func() {
+		agent = filepath.Join(dir, "missing-agent")
+		root := build(&elementalv1.SeedImage{Spec: elementalv1.SeedImageSpec{Installer: elementalv1.InstallerElemental3}}, e3iso)
+		Expect(filepath.Join(root, "elemental", "elemental-register")).To(BeAnExistingFile())
+		Expect(filepath.Join(root, "elemental", "elemental-system-agent")).ToNot(BeAnExistingFile())
 	})
 
 	It("builds an Elemental 2 ISO as before when it detects one", func() {

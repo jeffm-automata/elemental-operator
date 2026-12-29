@@ -41,40 +41,99 @@ const (
 	elemental3ISOSetup        = "/LiveOS/setup.sh"
 
 	elemental3InstallUnit = "elemental-register-install.service"
+	elemental3ResetUnit   = "elemental-register-reset.service"
+
+	// The system agent, carried next to elemental-register when the builder image has it: the installation hook
+	// installs it on the machine, so that the machine applies the operator's plans.
+	elemental3AgentInBuilder = "/usr/sbin/elemental-system-agent"
+	elemental3ISOAgent       = "/elemental/elemental-system-agent"
+
+	// What the recovery system of an Elemental 3 machine is told by (the Elemental 3 tool's kernel argument of the
+	// recovery entry), and where the reset plan leaves the reset request: on the EFI partition (label EFI), which
+	// the installed system mounts at /boot and the recovery system can mount.
+	elemental3RecoveryMark = "elm.recovery"
+	elemental3EfiLabel     = "EFI"
+	elemental3EfiMount     = "/boot"
+	elemental3ResetRequest = "elemental/reset-request"
 )
 
 // elemental3LiveSetup is the live system's configuration script of an Elemental 3 seed image. The live system of
 // an Elemental 3 installer medium runs /run/initramfs/live/LiveOS/setup.sh at boot (the Elemental 3 tool puts its
 // default unattended installer there).
+//
+// The installer keeps the medium on the installed machine's recovery partition, with this script and the files
+// under /elemental (the medium is the installer's overlay of the recovery system). So the recovery system runs this
+// script too: there it installs nothing, and resets the machine only when the Elemental operator asked for it (the
+// reset plan of a deleted MachineInventory leaves a request on the EFI partition and boots the recovery system
+// once), as an Elemental 2 machine resets from its recovery system.
 const elemental3LiveSetup = `#!/bin/sh
 # Written by the Elemental operator (SeedImage with installer elemental3). The live system of the Elemental 3
 # installer medium runs it at boot. It starts the registration of this machine with the Elemental operator, which
-# then installs the machine with the medium's installer and reboots it.
+# then installs the machine with the medium's installer and reboots it. In the recovery system of an installed
+# machine it starts the reset the Elemental operator requested, if any, instead.
 set -eu
 
 live=/run/initramfs/live
+bin=/run/elemental/bin
+units=/etc/systemd/system
+# Tests run the script under a root directory; the live system passes nothing.
+r="${ELEMENTAL_TEST_ROOT:-}"
 
 # System extensions on the medium are loaded at boot, as with the medium's default configuration.
-rm -rf /run/extensions
-ln -s "$live/extensions" /run/extensions
+rm -rf "$r/run/extensions"
+ln -s "$live/extensions" "$r/run/extensions"
 
-mkdir -p /run/elemental/bin
-install -m 0755 "$live/elemental/elemental-register" /run/elemental/bin/elemental-register
+mkdir -p "$r$bin"
+install -m 0755 "$r$live/elemental/elemental-register" "$r$bin/elemental-register"
 
-# The medium's own unattended installation must not start: the registration installs.
+# The medium's own unattended installation or reset must not start: the registration installs or resets.
 systemctl mask elemental-autoinstall.service >/dev/null 2>&1 || true
 
+if grep -qw ` + elemental3RecoveryMark + ` "$r/proc/cmdline"; then
+  unit=` + elemental3ResetUnit + `
+  mode="--reset"
+  cat > "$r$bin/elemental-reset-request" << 'END_OF_HELPER'
+#!/bin/sh
+# check: succeeds when the Elemental operator requested a reset of this machine (a file on its EFI partition).
+# clear: removes the request.
+set -u
+dev="$(blkid -L ` + elemental3EfiLabel + ` 2>/dev/null || true)"
+[ -n "$dev" ] || exit 1
+mnt="${ELEMENTAL_ESP_MOUNT:-/run/elemental/esp}"
+mkdir -p "$mnt"
+opts=ro
+[ "${1:-}" = clear ] && opts=rw
+mount -o "$opts" "$dev" "$mnt" || exit 1
+rc=1
+case "${1:-}" in
+  check) [ -f "$mnt/` + elemental3ResetRequest + `" ] && rc=0 ;;
+  clear) rm -f "$mnt/` + elemental3ResetRequest + `" && rc=0 ;;
+esac
+umount "$mnt" || true
+exit "$rc"
+END_OF_HELPER
+  chmod 0755 "$r$bin/elemental-reset-request"
+  extra="ExecCondition=$bin/elemental-reset-request check
+ExecStartPost=$bin/elemental-reset-request clear"
+  description="Elemental reset requested by the Elemental operator"
+else
+  unit=` + elemental3InstallUnit + `
+  mode="--install"
+  extra=""
+  description="Elemental registration and installation"
+fi
+
 # Show the progress on the first virtual terminal.
-mkdir -p /etc/systemd/system/getty@tty1.service.d
-cat > /etc/systemd/system/getty@tty1.service.d/override.conf << EOF
+mkdir -p "$r$units/getty@tty1.service.d"
+cat > "$r$units/getty@tty1.service.d/override.conf" << EOF
 [Service]
 ExecStart=
-ExecStart=-/usr/bin/journalctl --follow --no-pager --unit ` + elemental3InstallUnit + `
+ExecStart=-/usr/bin/journalctl --follow --no-pager --unit $unit
 EOF
 
-cat > /etc/systemd/system/` + elemental3InstallUnit + ` << EOF
+cat > "$r$units/$unit" << EOF
 [Unit]
-Description=Elemental registration and installation
+Description=$description
 Wants=network-online.target
 After=network-online.target
 ConditionPathExists=$live/elemental/registration.yaml
@@ -84,7 +143,8 @@ StartLimitBurst=30
 
 [Service]
 Type=oneshot
-ExecStart=/run/elemental/bin/elemental-register --debug --install --installer elemental3 --config-path $live/elemental/registration.yaml
+ExecStart=$bin/elemental-register --debug $mode --installer elemental3 --config-path $live/elemental/registration.yaml
+$extra
 Restart=on-failure
 RestartSec=30
 
@@ -92,7 +152,7 @@ RestartSec=30
 WantedBy=multi-user.target
 EOF
 
-systemctl enable ` + elemental3InstallUnit + `
+systemctl enable $unit
 `
 
 // isElemental3 tells whether the SeedImage asks for an Elemental 3 seed image explicitly.
@@ -156,13 +216,14 @@ func isoBuildCommand(seedImg *elementalv1.SeedImage, baseIsoPath string) string 
 		elemental3Detect(baseIsoPath), e3, elemental2XorrisoCommand(baseIsoPath))
 }
 
-// elemental3XorrisoCommand adds the registration, the registration client and the live configuration script to
-// the Elemental 3 installer ISO.
+// elemental3XorrisoCommand adds the registration, the registration client, the system agent (when the builder
+// image has one) and the live configuration script to the Elemental 3 installer ISO.
 func elemental3XorrisoCommand(baseIsoPath string) string {
 	return strings.Join([]string{
 		"xorriso", "-indev", baseIsoPath, "-outdev", "/iso/$(ELEMENTAL_OUTPUT_NAME)",
 		"-map", "/overlay/reg/livecd-cloud-config.yaml", elemental3ISORegistration,
 		"-map", elemental3RegisterInBuilder, elemental3ISORegister,
+		fmt.Sprintf("$(test -x %s && echo -map %s %s)", elemental3AgentInBuilder, elemental3AgentInBuilder, elemental3ISOAgent),
 		"-map", "/overlay/" + elemental3SetupMountPath, elemental3ISOSetup,
 		"-boot_image", "any", "replay",
 	}, " ")
