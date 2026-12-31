@@ -248,8 +248,11 @@ func TestElemental3RegistrationTemplatesAndMigration(t *testing.T) {
 		Config: elementalv1.Config{
 			CloudConfig: cloudConfig,
 			Elemental: elementalv1.Elemental{
-				Install: elementalv1.Install{Device: "/dev/vda", ISO: "https://example.test/e2.iso"},
-				Reset:   elementalv1.Reset{Enabled: true, ResetPersistent: true, ResetOEM: true, Reboot: true},
+				// The snapshotter is the CRD default, which the API server writes into every registration: it is not
+				// listed as ignored (L85 D4).
+				Install: elementalv1.Install{Device: "/dev/vda", ISO: "https://example.test/e2.iso",
+					Snapshotter: elementalv1.SnapshotterConfig{Type: "loopdevice", MaxSnaps: 2}},
+				Reset: elementalv1.Reset{Enabled: true, ResetPersistent: true, ResetOEM: true, Reboot: true},
 			},
 		},
 	})

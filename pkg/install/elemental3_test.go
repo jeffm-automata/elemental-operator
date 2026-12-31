@@ -375,7 +375,12 @@ var _ = Describe("Elemental 3 installer", Label("elemental3"), func() {
 		config.CloudConfig = map[string]runtime.RawExtension{"users": {Raw: []byte(`[{"name":"root"}]`)}}
 		config.Elemental.Install.ConfigURLs = []string{"x"}
 		config.Elemental.Install.PowerOff = true
-		config.Elemental.Install.Snapshotter.Type = "loopdevice"
+		// The CRD default (the API server writes it into every registration) is not a setting the user made (L85 D4).
+		config.Elemental.Install.Snapshotter = elementalv1.SnapshotterConfig{Type: "loopdevice", MaxSnaps: 2}
+		Expect(Elemental3UnsupportedSettings(config, elementalv1.NetworkConfig{})).ToNot(ContainElement(HavePrefix("install.snapshotter")))
+		config.Elemental.Install.Snapshotter = elementalv1.SnapshotterConfig{Type: "loopdevice", MaxSnaps: 5}
+		Expect(Elemental3UnsupportedSettings(config, elementalv1.NetworkConfig{})).To(ContainElement(HavePrefix("install.snapshotter")))
+		config.Elemental.Install.Snapshotter = elementalv1.SnapshotterConfig{Type: "btrfs", MaxSnaps: 2}
 		config.Elemental.Reset.Enabled = true
 		config.Elemental.Reset.SystemURI = "oci:example/os:1"
 		config.Elemental.Reset.ResetPersistent = true

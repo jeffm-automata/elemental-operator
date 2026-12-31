@@ -559,7 +559,7 @@ func Elemental3UnsupportedSettings(config elementalv1.Config, networkConfig elem
 	add(inst.PowerOff, "install.poweroff", "the medium reboots after installing")
 	add(inst.EjectCD, "install.eject-cd", "elemental-toolkit option")
 	add(inst.DisableBootEntry, "install.disable-boot-entry", "set by the installer medium")
-	add(inst.Snapshotter.Type != "", "install.snapshotter", "Elemental 3 uses btrfs snapshots")
+	add(snapshotterSet(inst.Snapshotter), "install.snapshotter", "Elemental 3 uses btrfs snapshots")
 	reset := config.Elemental.Reset
 	add(reset.Enabled && len(reset.ConfigURLs) > 0, "reset.config-urls", "cloud-init configuration of elemental-toolkit")
 	add(reset.Enabled && reset.SystemURI != "", "reset.system-uri", "a reset reinstalls the recovery system's OS")
@@ -568,6 +568,20 @@ func Elemental3UnsupportedSettings(config elementalv1.Config, networkConfig elem
 		"use the medium's network directory")
 	sort.Strings(out)
 	return out
+}
+
+// The snapshotter the MachineRegistration CRD defaults to (api/v1beta1 SnapshotterConfig); the API server writes
+// it into every registration that does not set one, so only another value is a setting the user made.
+const (
+	defaultSnapshotterType     = "loopdevice"
+	defaultSnapshotterMaxSnaps = 2
+)
+
+// snapshotterSet tells whether the registration sets a snapshotter other than the CRD default (L85, D4: the
+// default was reported as an ignored setting on every Elemental 3 machine).
+func snapshotterSet(s elementalv1.SnapshotterConfig) bool {
+	return (s.Type != "" && s.Type != defaultSnapshotterType) ||
+		(s.MaxSnaps != 0 && s.MaxSnaps != defaultSnapshotterMaxSnaps)
 }
 
 // The payload mark ends the script; binaries follow it byte for byte. The shell never reads past the exit before it.
