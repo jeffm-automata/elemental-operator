@@ -74,7 +74,10 @@ const elemental3LiveSetup = `#!/bin/sh
 set -eu
 
 live=/run/initramfs/live
-bin=/run/elemental/bin
+# In the live root, not under /run: the live system relabels its root after this script (SELinux), so the units start
+# the client as bin_t (unconfined_service_t), which may read the medium (iso9660_t). A copy under /run is var_run_t:
+# its unit runs as init_t and is denied reading the medium (L85).
+bin=/usr/local/bin
 units=/etc/systemd/system
 # Tests run the script under a root directory; the live system passes nothing.
 r="${ELEMENTAL_TEST_ROOT:-}"
