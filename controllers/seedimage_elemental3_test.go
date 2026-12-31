@@ -300,8 +300,13 @@ var _ = Describe("Elemental 3 live script", Label("elemental3"), func() {
 		Expect(unit).To(ContainSubstring("OnSuccess=reboot.target"))
 		Expect(read("etc/systemd/system/getty@tty1.service.d/override.conf")).To(ContainSubstring("--unit " + elemental3ResetUnit))
 		log, _ := os.ReadFile(systemctlLog)
-		Expect(string(log)).To(Equal("mask elemental-autoinstall.service\nenable "+elemental3ResetUnit+"\n"),
+		Expect(string(log)).To(Equal("mask elemental-autoinstall.service\nenable "+elemental3OnceUnit+"\nenable "+elemental3ResetUnit+"\n"),
 			"the tool's own reset (elemental-autoinstall) stays masked as well")
+		Expect(unit).To(ContainSubstring("\nAfter=network-online.target " + elemental3OnceUnit + "\n"))
+		once := read("etc/systemd/system/" + elemental3OnceUnit)
+		Expect(once).To(ContainSubstring("\nExecStart=/bin/sh /usr/local/bin/elemental-reset-request once\n"))
+		Expect(once).To(ContainSubstring("\nBefore=" + elemental3ResetUnit + "\n"))
+		Expect(once).To(ContainSubstring("\nWantedBy=multi-user.target\n"))
 
 		// The request helper, with fake blkid, mount and umount, and the EFI partition as a directory.
 		helper := filepath.Join(root, "usr/local/bin/elemental-reset-request")
@@ -337,6 +342,28 @@ var _ = Describe("Elemental 3 live script", Label("elemental3"), func() {
 			"mount -o ro /dev/vda1 " + esp, "umount " + esp,
 			"mount -o rw /dev/vda1 " + esp, "umount " + esp,
 			"mount -o ro /dev/vda1 " + esp, "umount " + esp, ""}, "\n")))
+
+		// once (L85 D7): next_entry=recovery, which the reset plan set for one boot, is removed from the environment
+		// block on the EFI partition, the one the boot loader reads it from; anything else stays.
+		env := filepath.Join(esp, "grubenv")
+		editenvLog := filepath.Join(filepath.Dir(root), "editenv.log")
+		Expect(os.WriteFile(filepath.Join(fakeBin, "grub2-editenv"), []byte("#!/bin/sh\necho \"$*\" >> "+editenvLog+"\n"+
+			"case \"$2\" in list) cat \"$1\" ;; unset) grep -v \"^$3=\" \"$1\" > \"$1.new\"; mv \"$1.new\" \"$1\" ;; esac\n"), 0755)).To(Succeed())
+		Expect(os.WriteFile(env, []byte("entries=active 1 recovery\nnext_entry=recovery\n"), 0644)).To(Succeed())
+		Expect(os.Remove(mountLog)).To(Succeed())
+		Expect(helperRun("once")).To(Succeed())
+		data, err := os.ReadFile(env)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(data)).To(Equal("entries=active 1 recovery\n"))
+		log, _ = os.ReadFile(mountLog)
+		Expect(string(log)).To(Equal("mount -o rw /dev/vda1 " + esp + "\numount " + esp + "\n"))
+		// Another chosen entry, or none, is left alone.
+		Expect(os.WriteFile(env, []byte("entries=active 1 recovery\nnext_entry=active\n"), 0644)).To(Succeed())
+		Expect(helperRun("once")).To(Succeed())
+		data, _ = os.ReadFile(env)
+		Expect(string(data)).To(Equal("entries=active 1 recovery\nnext_entry=active\n"))
+		log, _ = os.ReadFile(editenvLog)
+		Expect(string(log)).To(Equal(env + " list\n" + env + " unset next_entry\n" + env + " list\n"))
 	})
 })
 

@@ -42,6 +42,8 @@ const (
 
 	elemental3InstallUnit = "elemental-register-install.service"
 	elemental3ResetUnit   = "elemental-register-reset.service"
+	// elemental3OnceUnit makes the recovery boot of a reset plan happen once (see elemental3LiveSetup).
+	elemental3OnceUnit = "elemental-recovery-once.service"
 
 	// The system agent, carried next to elemental-register when the builder image has it: the installation hook
 	// installs it on the machine, so that the machine applies the operator's plans.
@@ -101,18 +103,25 @@ if grep -qw ` + elemental3RecoveryMark + ` "$r/proc/cmdline"; then
 #!/bin/sh
 # check: succeeds when the Elemental operator requested a reset of this machine (a file on its EFI partition).
 # clear: removes the request.
+# once: removes next_entry=recovery from the boot loader environment on the EFI partition, which the reset plan set
+# for one boot.
 set -u
 dev="$(blkid -L ` + elemental3EfiLabel + ` 2>/dev/null || true)"
 [ -n "$dev" ] || exit 1
 mnt="${ELEMENTAL_ESP_MOUNT:-/run/elemental/esp}"
 mkdir -p "$mnt"
 opts=ro
-[ "${1:-}" = clear ] && opts=rw
+case "${1:-}" in clear|once) opts=rw ;; esac
 mount -o "$opts" "$dev" "$mnt" || exit 1
 rc=1
 case "${1:-}" in
   check) [ -f "$mnt/` + elemental3ResetRequest + `" ] && rc=0 ;;
   clear) rm -f "$mnt/` + elemental3ResetRequest + `" && rc=0 ;;
+  once)
+    rc=0
+    case "$(grub2-editenv "$mnt/grubenv" list 2>/dev/null)" in
+      *next_entry=recovery*) grub2-editenv "$mnt/grubenv" unset next_entry || rc=1 ;;
+    esac ;;
 esac
 umount "$mnt" || true
 exit "$rc"
@@ -121,10 +130,29 @@ END_OF_HELPER
   extra="ExecCondition=/bin/sh $bin/elemental-reset-request check
 ExecStartPost=/bin/sh $bin/elemental-reset-request clear"
   description="Elemental reset requested by the Elemental operator"
+  # The reset plan boots the recovery system once (grub2-editenv set next_entry=recovery); the boot loader
+  # configuration that published installer media write clears next_entry in another environment block than the one
+  # it reads it from, so every later boot would be the recovery system again (L85, D7). Clear it here, at every
+  # recovery boot, before the reset runs.
+  cat > "$r$units/` + elemental3OnceUnit + `" << EOF
+[Unit]
+Description=Elemental: boot the recovery system once only
+Before=$unit
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh $bin/elemental-reset-request once
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl enable ` + elemental3OnceUnit + `
+  after=" ` + elemental3OnceUnit + `"
 else
   unit=` + elemental3InstallUnit + `
   mode="--install"
   extra=""
+  after=""
   description="Elemental registration and installation"
 fi
 
@@ -140,7 +168,7 @@ cat > "$r$units/$unit" << EOF
 [Unit]
 Description=$description
 Wants=network-online.target
-After=network-online.target
+After=network-online.target$after
 ConditionPathExists=$live/elemental/registration.yaml
 OnSuccess=reboot.target
 StartLimitIntervalSec=1800
