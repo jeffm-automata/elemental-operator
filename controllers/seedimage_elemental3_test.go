@@ -278,6 +278,8 @@ var _ = Describe("Elemental 3 live script", Label("elemental3"), func() {
 		Expect(unit).ToNot(ContainSubstring("ExecCondition"))
 		Expect(unit).ToNot(MatchRegexp(`(?m)^Exec[A-Za-z]*=/run/`),
 			"a program under /run is var_run_t: its unit runs as init_t and may not read the medium (SELinux, L85)")
+		Expect(unit).To(ContainSubstring("\nExecStartPre=-/usr/sbin/restorecon /usr/local/bin/elemental-register\nExecStart=/usr/local/bin/elemental-register "),
+			"the client is labelled bin_t before it starts: tmpfs_t (the live overlay) runs as init_t too (SELinux, L85)")
 		Expect(read("etc/systemd/system/getty@tty1.service.d/override.conf")).To(ContainSubstring("--unit " + elemental3InstallUnit))
 		Expect(filepath.Join(root, "etc/systemd/system", elemental3ResetUnit)).ToNot(BeAnExistingFile())
 		Expect(filepath.Join(root, "usr/local/bin/elemental-reset-request")).ToNot(BeAnExistingFile())
@@ -291,9 +293,10 @@ var _ = Describe("Elemental 3 live script", Label("elemental3"), func() {
 			"installing from the recovery system fails on the busy disk and would retry for ever")
 		unit := read("etc/systemd/system/" + elemental3ResetUnit)
 		Expect(unit).To(ContainSubstring("\nExecStart=/usr/local/bin/elemental-register --debug --reset --installer elemental3 --config-path /run/initramfs/live/elemental/registration.yaml\n"))
-		Expect(unit).To(ContainSubstring("\nExecCondition=/usr/local/bin/elemental-reset-request check\n"))
-		Expect(unit).To(ContainSubstring("\nExecStartPost=/usr/local/bin/elemental-reset-request clear\n"))
+		Expect(unit).To(ContainSubstring("\nExecCondition=/bin/sh /usr/local/bin/elemental-reset-request check\n"))
+		Expect(unit).To(ContainSubstring("\nExecStartPost=/bin/sh /usr/local/bin/elemental-reset-request clear\n"))
 		Expect(unit).ToNot(MatchRegexp(`(?m)^Exec[A-Za-z]*=/run/`))
+		Expect(unit).To(ContainSubstring("\nExecStartPre=-/usr/sbin/restorecon /usr/local/bin/elemental-register\nExecStart=/usr/local/bin/elemental-register "))
 		Expect(unit).To(ContainSubstring("OnSuccess=reboot.target"))
 		Expect(read("etc/systemd/system/getty@tty1.service.d/override.conf")).To(ContainSubstring("--unit " + elemental3ResetUnit))
 		log, _ := os.ReadFile(systemctlLog)

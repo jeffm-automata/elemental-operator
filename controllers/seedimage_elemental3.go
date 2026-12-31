@@ -74,9 +74,11 @@ const elemental3LiveSetup = `#!/bin/sh
 set -eu
 
 live=/run/initramfs/live
-# In the live root, not under /run: the live system relabels its root after this script (SELinux), so the units start
-# the client as bin_t (unconfined_service_t), which may read the medium (iso9660_t). A copy under /run is var_run_t:
-# its unit runs as init_t and is denied reading the medium (L85).
+# SELinux (the live system enforces it): a program the units start must be bin_t, so that it runs as
+# unconfined_service_t, which may read the medium (iso9660_t); one that is var_run_t (under /run) or tmpfs_t (the
+# live root's overlay, which the live relabel leaves as it is) runs as init_t and is denied (L85). So the client lives
+# in /usr/local/bin of the live root, its unit labels it with restorecon first, and the reset helper (a script) is run
+# by /bin/sh.
 bin=/usr/local/bin
 units=/etc/systemd/system
 # Tests run the script under a root directory; the live system passes nothing.
@@ -116,8 +118,8 @@ umount "$mnt" || true
 exit "$rc"
 END_OF_HELPER
   chmod 0755 "$r$bin/elemental-reset-request"
-  extra="ExecCondition=$bin/elemental-reset-request check
-ExecStartPost=$bin/elemental-reset-request clear"
+  extra="ExecCondition=/bin/sh $bin/elemental-reset-request check
+ExecStartPost=/bin/sh $bin/elemental-reset-request clear"
   description="Elemental reset requested by the Elemental operator"
 else
   unit=` + elemental3InstallUnit + `
@@ -146,6 +148,7 @@ StartLimitBurst=30
 
 [Service]
 Type=oneshot
+ExecStartPre=-/usr/sbin/restorecon $bin/elemental-register
 ExecStart=$bin/elemental-register --debug $mode --installer elemental3 --config-path $live/elemental/registration.yaml
 $extra
 Restart=on-failure
