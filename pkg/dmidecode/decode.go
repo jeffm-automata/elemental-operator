@@ -24,6 +24,8 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/rancher/elemental-operator/pkg/log"
+
 	values "github.com/rancher/wrangler/v3/pkg/data"
 	"github.com/rancher/wrangler/v3/pkg/kv"
 )
@@ -37,7 +39,24 @@ var smbiosTypes = []string{
 	"11", // OEM strings
 }
 
+// Decode returns the SMBIOS tables of this machine as dmidecode prints them. Without dmidecode (the Elemental 3 OS
+// does not ship it, L85 D8) it reads what the kernel exports under /sys/class/dmi/id instead: the BIOS, system,
+// base board and chassis information under the same names and keys dmidecode uses, so the registration's
+// templates (for example ${System Information/UUID}) work the same; processor information and OEM strings are
+// not there.
 func Decode() (map[string]interface{}, error) {
+	if _, err := exec.LookPath("dmidecode"); err != nil {
+		data, sysErr := decodeSysfs(sysfsDMIDir)
+		if sysErr != nil {
+			return nil, fmt.Errorf("no dmidecode (%w), and reading %s: %w", err, sysfsDMIDir, sysErr)
+		}
+		log.Warningf("dmidecode not found: SMBIOS data read from %s (no processor information, no OEM strings)", sysfsDMIDir)
+		return data, nil
+	}
+	return decodeDmidecode()
+}
+
+func decodeDmidecode() (map[string]interface{}, error) {
 	buf := &bytes.Buffer{}
 	for _, handle := range smbiosTypes {
 		tempBuf := &bytes.Buffer{}
