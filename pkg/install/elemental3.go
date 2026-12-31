@@ -47,10 +47,16 @@ const (
 	// Paths of the Elemental 3 installer medium (see the Elemental 3 tool, pkg/installer/media.go).
 	Elemental3LiveMount       = "/run/initramfs/live"
 	Elemental3LiveInstallDesc = Elemental3LiveMount + "/Install/install.yaml"
+	// Elemental3LiveSetup is the live system's configuration script of the medium (a seed medium's is the one the
+	// SeedImage build puts there, see controllers/seedimage_elemental3.go).
+	Elemental3LiveSetup = Elemental3LiveMount + "/LiveOS/setup.sh"
 
 	// Elemental3HookDir holds the installation hook while the installer runs; it is removed afterwards.
 	Elemental3HookDir  = "/run/elemental/register"
 	Elemental3HookFile = Elemental3HookDir + "/elemental3-install-hook.sh"
+	// Elemental3HookDescription is the copy of the medium's installation description the installation uses, which
+	// names the live configuration script for the recovery system (see recoveryDescription).
+	Elemental3HookDescription = Elemental3HookDir + "/install.yaml"
 
 	// Elemental3LiveSystemAgent is the system agent the seed medium carries next to elemental-register (the
 	// SeedImage build adds both). The hook installs it, so that the installed system applies the plans of the
@@ -129,9 +135,21 @@ func (i *elemental3Installer) InstallElemental(config elementalv1.Config, state 
 	}
 
 	if err := i.withHook(config, state, func(hook string) error {
+		description, err := i.recoveryDescription()
+		if err != nil {
+			return err
+		}
+		if description != "" {
+			defer func() {
+				if err := i.fs.Remove(description); err != nil && !os.IsNotExist(err) {
+					log.Warningf("removing installation description: %s", err)
+				}
+			}()
+		}
 		return i.runner.Install(elementalcli.Elemental3Install{
 			Target:       device,
 			ConfigScript: hook,
+			Description:  description,
 			Debug:        config.Elemental.Install.Debug,
 		})
 	}); err != nil {
@@ -192,6 +210,82 @@ func (i *elemental3Installer) withHook(config elementalv1.Config, state register
 		}
 	}()
 	return run(Elemental3HookFile)
+}
+
+// recoveryDescription writes a copy of the medium's installation description that names the medium's live
+// configuration script as the one of the installer (installer.configScript), and returns its path; "" when the
+// medium has no description or no live script (the installer then uses its own description, as before).
+//
+// The installer keeps the medium on the recovery partition, but copies the medium's LiveOS directory there only
+// as far as the description names its files: the squashfs image always, LiveOS/setup.sh only from
+// installer.configScript, which the published installer media do not set (their setup.sh is the unattended
+// installer). Without the script the recovery system of a seed-medium machine runs neither the registration's
+// reset unit nor the live system's SELinux relabel, which the medium's boot runs only when the script exists; then
+// D-Bus fails and the recovery system has no network (L85, D6). The script itself starts nothing in a recovery
+// system unless the operator asked for a reset (see elemental3LiveSetup in the operator's SeedImage code).
+func (i *elemental3Installer) recoveryDescription() (string, error) {
+	if _, err := i.fs.Stat(Elemental3LiveSetup); err != nil {
+		if os.IsNotExist(err) {
+			log.Warningf("No live configuration script on the medium (%s): the recovery system cannot reset this machine", Elemental3LiveSetup)
+			return "", nil
+		}
+		return "", fmt.Errorf("checking the live configuration script '%s': %w", Elemental3LiveSetup, err)
+	}
+	data, err := i.fs.ReadFile(Elemental3LiveInstallDesc)
+	if os.IsNotExist(err) {
+		log.Warningf("No installation description on the medium (%s): the recovery system cannot reset this machine", Elemental3LiveInstallDesc)
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("reading installer description '%s': %w", Elemental3LiveInstallDesc, err)
+	}
+	out, err := setInstallerConfigScript(data, Elemental3LiveSetup)
+	if err != nil {
+		return "", fmt.Errorf("installer description '%s': %w", Elemental3LiveInstallDesc, err)
+	}
+	if err := vfs.MkdirAll(i.fs, Elemental3HookDir, 0700); err != nil {
+		return "", fmt.Errorf("creating directory '%s': %w", Elemental3HookDir, err)
+	}
+	if err := i.fs.WriteFile(Elemental3HookDescription, out, 0600); err != nil {
+		return "", fmt.Errorf("writing installation description: %w", err)
+	}
+	return Elemental3HookDescription, nil
+}
+
+// setInstallerConfigScript returns the installation description with installer.configScript set to script and
+// everything else as it was (also keys this client does not know).
+func setInstallerConfigScript(description []byte, script string) ([]byte, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(description, &doc); err != nil {
+		return nil, fmt.Errorf("parsing: %w", err)
+	}
+	if doc.Kind == 0 {
+		doc = yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}}
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, errors.New("not a mapping")
+	}
+	installer := mappingValue(doc.Content[0], "installer")
+	if installer.Kind == yaml.ScalarNode && installer.Tag == "!!null" {
+		*installer = yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	}
+	if installer.Kind != yaml.MappingNode {
+		return nil, errors.New("installer is not a mapping")
+	}
+	*mappingValue(installer, "configScript") = yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: script}
+	return yaml.Marshal(&doc)
+}
+
+// mappingValue returns the value node of key in the mapping m, added as null when missing.
+func mappingValue(m *yaml.Node, key string) *yaml.Node {
+	for n := 0; n+1 < len(m.Content); n += 2 {
+		if m.Content[n].Value == key {
+			return m.Content[n+1]
+		}
+	}
+	value := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null"}
+	m.Content = append(m.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, value)
+	return value
 }
 
 // ResetElementalNetwork is not supported: the network configuration of an Elemental 3 system comes from its

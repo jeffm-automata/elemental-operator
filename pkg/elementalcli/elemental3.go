@@ -34,6 +34,9 @@ type Elemental3Install struct {
 	Target string
 	// ConfigScript is the installation's configuration hook, run by the installer inside the new system.
 	ConfigScript string
+	// Description is an installation description to use instead of the medium's own (elemental3ctl install
+	// --description); empty: the medium's /Install/install.yaml. Not used by a reset.
+	Description string
 	// Debug enables the installer's debug output.
 	Debug bool
 }
@@ -61,6 +64,9 @@ func Elemental3InstallArgs(conf Elemental3Install) []string {
 		args = append(args, "--debug")
 	}
 	args = append(args, "install")
+	if conf.Description != "" {
+		args = append(args, "--description", conf.Description)
+	}
 	if conf.Target != "" {
 		args = append(args, "--target", conf.Target)
 	}

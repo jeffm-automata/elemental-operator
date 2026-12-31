@@ -55,8 +55,10 @@ type fakeElemental3Runner struct {
 	resets int
 	calls  []elementalcli.Elemental3Install
 	hooks  [][]byte
-	fs     vfs.FS
-	err    error
+	// descriptions holds the installation description each call was given (nil: none).
+	descriptions [][]byte
+	fs           vfs.FS
+	err          error
 }
 
 func (f *fakeElemental3Runner) Reset(conf elementalcli.Elemental3Install) error {
@@ -72,6 +74,15 @@ func (f *fakeElemental3Runner) Install(conf elementalcli.Elemental3Install) erro
 	Expect(err).ToNot(HaveOccurred())
 	Expect(info.Mode().Perm()).To(Equal(os.FileMode(0700)))
 	f.hooks = append(f.hooks, hook)
+	var desc []byte
+	if conf.Description != "" {
+		desc, err = f.fs.ReadFile(conf.Description)
+		Expect(err).ToNot(HaveOccurred())
+		info, err := f.fs.Stat(conf.Description)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(info.Mode().Perm()).To(Equal(os.FileMode(0600)))
+	}
+	f.descriptions = append(f.descriptions, desc)
 	return f.err
 }
 
@@ -283,6 +294,65 @@ var _ = Describe("Elemental 3 installer", Label("elemental3"), func() {
 		Expect(fs.WriteFile(Elemental3LiveInstallDesc, []byte("configScript: /nowhere.sh\n"), 0644)).To(Succeed())
 		Expect(inst.InstallElemental(config, register.State{}, elementalv1.NetworkConfig{})).To(MatchError(ContainSubstring("/nowhere.sh")))
 		Expect(runner.calls).To(HaveLen(2))
+	})
+
+	It("names the medium's live script in the description it installs with, so the recovery partition gets it (L85 D6)", func() {
+		Expect(vfs.MkdirAll(fs, "/run/initramfs/live/Install", 0755)).To(Succeed())
+		Expect(vfs.MkdirAll(fs, "/run/initramfs/live/LiveOS", 0755)).To(Succeed())
+		// The layout of the published installer medium's description: no installer.configScript; a key this
+		// client does not know must survive.
+		medium := "sourceOS: raw:///run/initramfs/live/LiveOS/squashfs.img\n" +
+			"disks:\n- partitions:\n  - role: efi\n  - role: recovery\n  - role: system\n" +
+			"installer:\n  overlayTree: dir:///run/initramfs/live\n  kernelCmdline: console=ttyS0\n" +
+			"futureKey: kept\n"
+		Expect(fs.WriteFile(Elemental3LiveInstallDesc, []byte(medium), 0644)).To(Succeed())
+		Expect(fs.WriteFile(Elemental3LiveSetup, []byte("#!/bin/sh\n"), 0755)).To(Succeed())
+		config := e3Config()
+		config.Elemental.Install.Device = "/dev/vda"
+		Expect(inst.InstallElemental(config, register.State{}, elementalv1.NetworkConfig{})).To(Succeed())
+
+		Expect(runner.calls).To(HaveLen(1))
+		Expect(runner.calls[0].Description).To(Equal(Elemental3HookDescription))
+		Expect(elementalcli.Elemental3InstallArgs(runner.calls[0])).To(Equal([]string{
+			"elemental3ctl", "install", "--description", Elemental3HookDescription, "--target", "/dev/vda", "--config", Elemental3HookFile}))
+		got := map[string]interface{}{}
+		Expect(yaml.Unmarshal(runner.descriptions[0], &got)).To(Succeed())
+		want := map[string]interface{}{}
+		Expect(yaml.Unmarshal([]byte(medium), &want)).To(Succeed())
+		want["installer"].(map[string]interface{})["configScript"] = "/run/initramfs/live/LiveOS/setup.sh"
+		Expect(got).To(Equal(want))
+		_, err := fs.Stat(Elemental3HookDescription)
+		Expect(os.IsNotExist(err)).To(BeTrue(), "the copy is removed after the installation")
+
+		// A description with no installer section, and one that already names another script.
+		for _, d := range []string{"disks: []\n", "installer:\n  configScript: /elsewhere.sh\n", ""} {
+			Expect(fs.WriteFile(Elemental3LiveInstallDesc, []byte(d), 0644)).To(Succeed())
+			Expect(inst.InstallElemental(config, register.State{}, elementalv1.NetworkConfig{})).To(Succeed())
+			got := map[string]interface{}{}
+			Expect(yaml.Unmarshal(runner.descriptions[len(runner.descriptions)-1], &got)).To(Succeed())
+			Expect(got["installer"]).To(Equal(map[string]interface{}{"configScript": "/run/initramfs/live/LiveOS/setup.sh"}), d)
+		}
+
+		// A broken description is an error, not a silent installation without a reset path.
+		Expect(fs.WriteFile(Elemental3LiveInstallDesc, []byte("installer: [a, b]\n"), 0644)).To(Succeed())
+		Expect(inst.InstallElemental(config, register.State{}, elementalv1.NetworkConfig{})).To(MatchError(ContainSubstring("installer is not a mapping")))
+
+		// No live script on the medium: the medium's own description, as before.
+		Expect(fs.Remove(Elemental3LiveSetup)).To(Succeed())
+		Expect(fs.WriteFile(Elemental3LiveInstallDesc, []byte(medium), 0644)).To(Succeed())
+		n := len(runner.calls)
+		Expect(inst.InstallElemental(config, register.State{}, elementalv1.NetworkConfig{})).To(Succeed())
+		Expect(runner.calls[n].Description).To(BeEmpty())
+	})
+
+	It("resets with the recovery partition's own description", func() {
+		Expect(vfs.MkdirAll(fs, "/run/initramfs/live/LiveOS", 0755)).To(Succeed())
+		Expect(vfs.MkdirAll(fs, "/run/initramfs/live/Install", 0755)).To(Succeed())
+		Expect(fs.WriteFile(Elemental3LiveSetup, []byte("#!/bin/sh\n"), 0755)).To(Succeed())
+		Expect(fs.WriteFile(Elemental3LiveInstallDesc, []byte("disks: []\n"), 0644)).To(Succeed())
+		Expect(inst.ResetElemental(e3Config(), register.State{}, elementalv1.NetworkConfig{})).To(Succeed())
+		Expect(runner.calls[0].Description).To(BeEmpty())
+		Expect(elementalcli.Elemental3ResetArgs(runner.calls[0])).ToNot(ContainElement("--description"))
 	})
 
 	It("reports an installer failure and still removes the hook", func() {
