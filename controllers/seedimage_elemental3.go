@@ -188,9 +188,10 @@ func validateElemental3(seedImg *elementalv1.SeedImage) error {
 }
 
 // elemental3Detect succeeds when the ISO is an Elemental 3 installer medium: it has the installer's description
-// /Install/install.yaml, which Elemental 2 ISOs do not have.
+// /Install/install.yaml, which Elemental 2 ISOs do not have. Only xorriso and the shell: the seedimage-builder image
+// has no grep (L85: with grep the detection always failed in the build pod and built Elemental 2 seed images).
 func elemental3Detect(baseIsoPath string) string {
-	return fmt.Sprintf("xorriso -indev %s -find /Install -name install.yaml 2>/dev/null | grep -qx \"'/Install/install.yaml'\"", baseIsoPath)
+	return fmt.Sprintf("case \"$(xorriso -indev %s -find /Install -name install.yaml 2>/dev/null)\" in *\"'/Install/install.yaml'\"*) true ;; *) false ;; esac", baseIsoPath)
 }
 
 // elemental2XorrisoCommand adds the registration and the cloud-config to an Elemental 2 base ISO (unchanged).

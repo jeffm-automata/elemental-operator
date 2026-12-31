@@ -416,6 +416,26 @@ var _ = Describe("Elemental 3 seed image build step", Label("elemental3"), func(
 		Expect(filepath.Join(root, "elemental", "elemental-system-agent")).ToNot(BeAnExistingFile())
 	})
 
+	It("detects with only xorriso and the shell, as in the builder image (no grep)", func() {
+		xorriso, err := exec.LookPath("xorriso")
+		Expect(err).ToNot(HaveOccurred())
+		bash, err := exec.LookPath("bash")
+		Expect(err).ToNot(HaveOccurred())
+		onlyXorriso := filepath.Join(dir, "only-xorriso")
+		Expect(os.MkdirAll(onlyXorriso, 0755)).To(Succeed())
+		Expect(os.Symlink(xorriso, filepath.Join(onlyXorriso, "xorriso"))).To(Succeed())
+		detect := func(iso string) string {
+			cmd := exec.Command(bash, "-c", "if "+elemental3Detect(iso)+"; then echo elemental3; else echo elemental2; fi")
+			cmd.Env = []string{"PATH=" + onlyXorriso}
+			out, err := cmd.CombinedOutput()
+			Expect(err).ToNot(HaveOccurred(), string(out))
+			return string(out)
+		}
+		Expect(detect(e3iso)).To(Equal("elemental3\n"))
+		Expect(detect(e2iso)).To(Equal("elemental2\n"))
+		Expect(detect(filepath.Join(dir, "missing.iso"))).To(Equal("elemental2\n"))
+	})
+
 	It("builds an Elemental 2 ISO as before when it detects one", func() {
 		root := build(&elementalv1.SeedImage{}, e2iso)
 		Expect(filepath.Join(root, "livecd-cloud-config.yaml")).To(BeAnExistingFile())
