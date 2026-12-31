@@ -172,7 +172,7 @@ func newCommandWith(fs vfs.FS, newClient func(installerName string) register.Cli
 				return fmt.Errorf("saving registration state: %w", err)
 			}
 			// Validate remote config
-			log.Debugf("Fetched configuration from manager cluster:\n%s\n\n", string(data))
+			log.Debugf("Fetched configuration from manager cluster:\n%s\n\n", redactedConfig(data))
 			if err := yaml.Unmarshal(data, &cfg); err != nil {
 				return fmt.Errorf("parsing returned configuration: %w", err)
 			}
@@ -365,3 +365,31 @@ func getRegistrationCA(fs vfs.FS, config elementalv1.Config) ([]byte, error) {
 	}
 	return []byte(registration.CACert), nil
 }
+
+// redactedConfig returns the configuration the registration server returned, for the debug log, without its
+// secrets: the system agent token (it lets anyone act as this machine's agent) and the cloud-config (it may hold
+// passwords and keys) are replaced by a note. The journal of a machine can be read by more than root (group
+// systemd-journal, adm), so no secret may reach it (L85, D5).
+func redactedConfig(data []byte) string {
+	conf := map[string]interface{}{}
+	if err := yaml.Unmarshal(data, &conf); err != nil {
+		return fmt.Sprintf("(%d bytes, not shown: %s)", len(data), err)
+	}
+	if elemental, ok := conf["elemental"].(map[string]interface{}); ok {
+		if agent, ok := elemental["system-agent"].(map[string]interface{}); ok {
+			if _, ok := agent["token"]; ok {
+				agent["token"] = redactedNote
+			}
+		}
+	}
+	if _, ok := conf["cloud-config"]; ok {
+		conf["cloud-config"] = redactedNote
+	}
+	out, err := yaml.Marshal(conf)
+	if err != nil {
+		return fmt.Sprintf("(%d bytes, not shown: %s)", len(data), err)
+	}
+	return string(out)
+}
+
+const redactedNote = "(not logged)"
