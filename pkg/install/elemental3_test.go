@@ -430,7 +430,9 @@ var _ = Describe("Elemental 3 installed system", Label("elemental3"), func() {
 		unit, err := os.ReadFile(filepath.Join(root, "/etc/systemd/system", Elemental3HostnameUnit))
 		Expect(err).ToNot(HaveOccurred())
 		Expect(string(unit)).To(ContainSubstring("ExecStart=/usr/bin/hostnamectl set-hostname m-test\n"))
-		Expect(string(unit)).To(ContainSubstring("ConditionPathExists=!/etc/hostname"))
+		Expect(string(unit)).To(ContainSubstring("ConditionFileNotEmpty=!/etc/hostname\n"),
+			"the Elemental 3 OS image has an empty /etc/hostname: only a non-empty one is a hostname the medium set (L85)")
+		Expect(string(unit)).ToNot(ContainSubstring("ConditionPathExists=!/etc/hostname"))
 		Expect(filepath.Join(root, "/etc/hostname")).ToNot(BeAnExistingFile(),
 			"a hostname file in the new system would make a first-boot configuration that writes one fail")
 

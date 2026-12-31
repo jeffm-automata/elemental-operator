@@ -363,12 +363,13 @@ WantedBy=timers.target
 
 // elemental3HostnameUnit sets the MachineInventory's name as the hostname at the first boot, the Elemental 2 rule
 // (there the cluster's bootstrap plan sets it). A hostname the medium's own first-boot configuration sets wins:
-// the unit runs only while /etc/hostname does not exist. Not written by the hook, as a hostname file in the new
-// system would make a first-boot configuration that writes it fail.
+// the unit runs only while /etc/hostname is missing or empty (the Elemental 3 OS image ships an empty one, L85).
+// Not written by the hook, as a hostname file in the new system would make a first-boot configuration that writes
+// it fail.
 func elemental3HostnameUnit(name string) string {
 	return `[Unit]
 Description=Elemental: set the hostname to the MachineInventory name
-ConditionPathExists=!/etc/hostname
+ConditionFileNotEmpty=!/etc/hostname
 
 [Service]
 Type=oneshot
