@@ -355,6 +355,59 @@ var _ = Describe("Elemental 3 installer", Label("elemental3"), func() {
 		Expect(elementalcli.Elemental3ResetArgs(runner.calls[0])).ToNot(ContainElement("--description"))
 	})
 
+	It("resets with the recovery partition's real size when the kept description names a larger one (L87)", func() {
+		// What the installer kept on the recovery partition of a seed-medium machine: the partition has 1152 MiB,
+		// the description 1408 MiB (the installer sized the content after partitioning).
+		kept := "sourceOS:\n    uri: raw:///run/initramfs/live/LiveOS/squashfs.img\n" +
+			"disks:\n    - partitions:\n" +
+			"        - label: EFI\n          size: 1024\n          role: efi\n          uuid: 8d6da81b-c127-4ebb-8078-e8883d27ca8b\n" +
+			"        - label: RECOVERY\n          fileSystem: ext4\n          size: 1408\n          role: recovery\n          uuid: 2805cb92-3dca-4de0-872c-2abb08e4706e\n          hidden: true\n" +
+			"        - label: SYSTEM\n          role: system\n          uuid: 876a324e-bfd2-4d36-a827-a592c2df2af5\n" +
+			"configScript: /run/initramfs/live/Install/setup.sh\nfutureKey: kept\n"
+		Expect(vfs.MkdirAll(fs, "/run/initramfs/live/Install", 0755)).To(Succeed())
+		Expect(fs.WriteFile(Elemental3LiveInstallDesc, []byte(kept), 0644)).To(Succeed())
+		Expect(fs.WriteFile("/run/initramfs/live/Install/setup.sh", []byte("#!/bin/sh\n"), 0700)).To(Succeed())
+		inst.disks = []*ghw.Disk{{Name: "vda", SizeBytes: 30 * 1024 * 1024 * 1024, Partitions: []*ghw.Partition{
+			{Name: "vda1", Label: "EFI", UUID: "8D6DA81B-C127-4EBB-8078-E8883D27CA8B", SizeBytes: 1024 * 1024 * 1024},
+			{Name: "vda2", Label: "RECOVERY", UUID: "2805CB92-3DCA-4DE0-872C-2ABB08E4706E", SizeBytes: 1152 * 1024 * 1024},
+			{Name: "vda3", Label: "SYSTEM", UUID: "876A324E-BFD2-4D36-A827-A592C2DF2AF5", SizeBytes: 28 * 1024 * 1024 * 1024},
+		}}}
+		Expect(inst.ResetElemental(e3Config(), register.State{}, elementalv1.NetworkConfig{})).To(Succeed())
+		Expect(runner.calls[0].Description).To(Equal(Elemental3HookDescription))
+		Expect(elementalcli.Elemental3ResetArgs(runner.calls[0])).To(Equal([]string{
+			"elemental3ctl", "reset", "--description", Elemental3HookDescription, "--config", Elemental3HookFile}))
+		var got struct {
+			Disks []struct {
+				Partitions []struct {
+					Label string `yaml:"label"`
+					Size  int    `yaml:"size"`
+					UUID  string `yaml:"uuid"`
+				} `yaml:"partitions"`
+			} `yaml:"disks"`
+			ConfigScript string `yaml:"configScript"`
+			FutureKey    string `yaml:"futureKey"`
+		}
+		Expect(yaml.Unmarshal(runner.descriptions[0], &got)).To(Succeed())
+		Expect(got.Disks[0].Partitions[1].Size).To(Equal(1152), "the size the partition has")
+		Expect(got.Disks[0].Partitions[0].Size).To(Equal(1024))
+		Expect(got.Disks[0].Partitions[2].Size).To(Equal(0), "the system partition keeps taking the rest")
+		Expect(got.ConfigScript).To(Equal("/run/initramfs/live/Install/setup.sh"), "the kept hook is still chained")
+		Expect(got.FutureKey).To(Equal("kept"))
+		_, err := fs.Stat(Elemental3HookDescription)
+		Expect(os.IsNotExist(err)).To(BeTrue(), "the copy is removed after the reset")
+
+		// Sizes that agree, or no partition found: the kept description as it is.
+		for _, size := range []uint64{1408, 0} {
+			inst.disks[0].Partitions[1].SizeBytes = size * 1024 * 1024
+			if size == 0 {
+				inst.disks[0].Partitions = inst.disks[0].Partitions[:1]
+			}
+			n := len(runner.calls)
+			Expect(inst.ResetElemental(e3Config(), register.State{}, elementalv1.NetworkConfig{})).To(Succeed())
+			Expect(runner.calls[n].Description).To(BeEmpty())
+		}
+	})
+
 	It("reports an installer failure and still removes the hook", func() {
 		runner.err = errors.New("boom")
 		config := e3Config()

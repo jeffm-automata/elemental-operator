@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -170,8 +171,20 @@ func (i *elemental3Installer) ResetElemental(config elementalv1.Config, state re
 		log.Warningf("Not applied on Elemental 3: %s", s)
 	}
 	if err := i.withHook(config, state, func(hook string) error {
+		description, err := i.resetDescription()
+		if err != nil {
+			return err
+		}
+		if description != "" {
+			defer func() {
+				if err := i.fs.Remove(description); err != nil && !os.IsNotExist(err) {
+					log.Warningf("removing reset description: %s", err)
+				}
+			}()
+		}
 		return i.runner.Reset(elementalcli.Elemental3Install{
 			ConfigScript: hook,
+			Description:  description,
 			Debug:        config.Elemental.Install.Debug || config.Elemental.Reset.Debug,
 		})
 	}); err != nil {
@@ -250,6 +263,126 @@ func (i *elemental3Installer) recoveryDescription() (string, error) {
 		return "", fmt.Errorf("writing installation description: %w", err)
 	}
 	return Elemental3HookDescription, nil
+}
+
+// resetDescription writes a copy of the recovery partition's installation description in which the recovery
+// partition has the size it really has on the disk, and returns its path; "" when the sizes agree or the
+// description or the partition cannot be found (the installer then uses the description as it is, as before).
+//
+// The installer creates the recovery partition with the size the description names, then sizes the partition's
+// content and writes the larger size into the description it keeps there, without growing the partition. A seed
+// medium adds the registration client and the system agent (about 100 MB) to what the recovery partition holds, so
+// the kept description names more than the partition has (1408 MiB for 1152 MiB, L87) and the reset's
+// systemd-repart cannot match the disk: "Can't fit requested partitions into available free space". A reset does
+// not change the recovery partition, so its real size is the right one for the reset.
+func (i *elemental3Installer) resetDescription() (string, error) {
+	data, err := i.fs.ReadFile(Elemental3LiveInstallDesc)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("reading installer description '%s': %w", Elemental3LiveInstallDesc, err)
+	}
+	out, changed, err := setRecoverySize(data, i.partitionSizeMiB)
+	if err != nil {
+		log.Warningf("Installer description '%s': %s: resetting with it as it is", Elemental3LiveInstallDesc, err)
+		return "", nil
+	}
+	if !changed {
+		return "", nil
+	}
+	if err := vfs.MkdirAll(i.fs, Elemental3HookDir, 0700); err != nil {
+		return "", fmt.Errorf("creating directory '%s': %w", Elemental3HookDir, err)
+	}
+	if err := i.fs.WriteFile(Elemental3HookDescription, out, 0600); err != nil {
+		return "", fmt.Errorf("writing reset description: %w", err)
+	}
+	return Elemental3HookDescription, nil
+}
+
+// partitionSizeMiB returns the size in MiB of the partition with the given partition UUID or, when none has it,
+// with the given label (partition or file system label); false when there is none.
+func (i *elemental3Installer) partitionSizeMiB(uuid, label string) (uint64, bool) {
+	var byLabel *block.Partition
+	for _, d := range i.disks {
+		for _, p := range d.Partitions {
+			if uuid != "" && strings.EqualFold(p.UUID, uuid) {
+				return p.SizeBytes / (1024 * 1024), true
+			}
+			if byLabel == nil && label != "" && (p.Label == label || p.FilesystemLabel == label) {
+				byLabel = p
+			}
+		}
+	}
+	if byLabel != nil {
+		return byLabel.SizeBytes / (1024 * 1024), true
+	}
+	return 0, false
+}
+
+// setRecoverySize returns the description with the size of its recovery partition set to what sizeOf reports for
+// it (by uuid, then label), everything else as it was; changed is false when nothing had to change.
+func setRecoverySize(description []byte, sizeOf func(uuid, label string) (uint64, bool)) ([]byte, bool, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(description, &doc); err != nil {
+		return nil, false, fmt.Errorf("parsing: %w", err)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, false, errors.New("not a mapping")
+	}
+	changed := false
+	disks := lookup(doc.Content[0], "disks")
+	if disks == nil || disks.Kind != yaml.SequenceNode {
+		return nil, false, nil
+	}
+	for _, disk := range disks.Content {
+		parts := lookup(disk, "partitions")
+		if parts == nil || parts.Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, part := range parts.Content {
+			if role := lookup(part, "role"); role == nil || role.Value != "recovery" {
+				continue
+			}
+			var uuid, label string
+			if n := lookup(part, "uuid"); n != nil {
+				uuid = n.Value
+			}
+			if n := lookup(part, "label"); n != nil {
+				label = n.Value
+			}
+			size, ok := sizeOf(uuid, label)
+			if !ok || size == 0 {
+				continue
+			}
+			want := strconv.FormatUint(size, 10)
+			node := mappingValue(part, "size")
+			if node.Value == want {
+				continue
+			}
+			log.Warningf("Recovery partition: the installation description says %s MiB, the partition has %s MiB: resetting with %s MiB", node.Value, want, want)
+			*node = yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: want}
+			changed = true
+		}
+	}
+	if !changed {
+		return nil, false, nil
+	}
+	out, err := yaml.Marshal(&doc)
+	return out, true, err
+}
+
+// lookup returns the value node of key in the mapping m, nil when m is no mapping or has no such key.
+func lookup(m *yaml.Node, key string) *yaml.Node {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	for n := 0; n+1 < len(m.Content); n += 2 {
+		if m.Content[n].Value == key {
+			return m.Content[n+1]
+		}
+	}
+	return nil
 }
 
 // setInstallerConfigScript returns the installation description with installer.configScript set to script and
