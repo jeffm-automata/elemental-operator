@@ -372,8 +372,14 @@ var _ = Describe("Elemental 3 installer", Label("elemental3"), func() {
 			{Name: "vda2", Label: "RECOVERY", UUID: "2805CB92-3DCA-4DE0-872C-2ABB08E4706E", SizeBytes: 1152 * 1024 * 1024},
 			{Name: "vda3", Label: "SYSTEM", UUID: "876A324E-BFD2-4D36-A827-A592C2DF2AF5", SizeBytes: 28 * 1024 * 1024 * 1024},
 		}}}
+		var commands []string
+		inst.command = func(name string, args ...string) ([]byte, error) {
+			commands = append(commands, strings.Join(append([]string{name}, args...), " "))
+			return nil, nil
+		}
 		Expect(inst.ResetElemental(e3Config(), register.State{}, elementalv1.NetworkConfig{})).To(Succeed())
 		Expect(runner.calls[0].Description).To(Equal(Elemental3HookDescription))
+		Expect(commands).To(ContainElement("sfdisk --delete /dev/vda 3"))
 		Expect(elementalcli.Elemental3ResetArgs(runner.calls[0])).To(Equal([]string{
 			"elemental3ctl", "reset", "--description", Elemental3HookDescription, "--config", Elemental3HookFile}))
 		var got struct {
@@ -406,6 +412,52 @@ var _ = Describe("Elemental 3 installer", Label("elemental3"), func() {
 			Expect(inst.ResetElemental(e3Config(), register.State{}, elementalv1.NetworkConfig{})).To(Succeed())
 			Expect(runner.calls[n].Description).To(BeEmpty())
 		}
+	})
+
+	It("removes the system partition before the reset creates it again, and nothing else (L87)", func() {
+		desc := "disks:\n    - partitions:\n" +
+			"        - label: EFI\n          role: efi\n          uuid: 8d6da81b-c127-4ebb-8078-e8883d27ca8b\n" +
+			"        - label: RECOVERY\n          size: 1152\n          role: recovery\n          uuid: 2805cb92-3dca-4de0-872c-2abb08e4706e\n" +
+			"        - label: SYSTEM\n          role: system\n          uuid: 876a324e-bfd2-4d36-a827-a592c2df2af5\n"
+		Expect(vfs.MkdirAll(fs, "/run/initramfs/live/Install", 0755)).To(Succeed())
+		Expect(fs.WriteFile(Elemental3LiveInstallDesc, []byte(desc), 0644)).To(Succeed())
+		inst.disks = []*ghw.Disk{{Name: "nvme0n1", SizeBytes: 30 * 1024 * 1024 * 1024, Partitions: []*ghw.Partition{
+			{Name: "nvme0n1p1", Label: "EFI", UUID: "8D6DA81B-C127-4EBB-8078-E8883D27CA8B", SizeBytes: 1024 * 1024 * 1024},
+			{Name: "nvme0n1p2", Label: "RECOVERY", UUID: "2805CB92-3DCA-4DE0-872C-2ABB08E4706E", SizeBytes: 1152 * 1024 * 1024},
+			{Name: "nvme0n1p3", Label: "SYSTEM", UUID: "876A324E-BFD2-4D36-A827-A592C2DF2AF5", SizeBytes: 28 * 1024 * 1024 * 1024},
+		}}}
+		var log []string
+		inst.command = func(name string, args ...string) ([]byte, error) {
+			log = append(log, strings.Join(append([]string{name}, args...), " "))
+			return nil, nil
+		}
+		Expect(inst.ResetElemental(e3Config(), register.State{}, elementalv1.NetworkConfig{})).To(Succeed())
+		Expect(log).To(Equal([]string{
+			"wipefs --all /dev/nvme0n1p3",
+			"sfdisk --delete /dev/nvme0n1 3",
+			"partx -u /dev/nvme0n1",
+			"udevadm settle",
+		}), "the installer's reset formats only partitions it creates: the old system file system must go first")
+		Expect(runner.resets).To(Equal(1))
+		Expect(runner.calls[0].Description).To(BeEmpty(), "sizes agree: the kept description as it is")
+
+		// No system partition on the disk (a disk image's first boot): nothing to remove.
+		log = nil
+		inst.disks[0].Partitions = inst.disks[0].Partitions[:2]
+		Expect(inst.ResetElemental(e3Config(), register.State{}, elementalv1.NetworkConfig{})).To(Succeed())
+		Expect(log).To(BeEmpty())
+		Expect(runner.resets).To(Equal(2))
+
+		// Removing fails: no reset on a half-prepared disk.
+		inst.disks[0].Partitions = append(inst.disks[0].Partitions, &ghw.Partition{Name: "nvme0n1p3", Label: "SYSTEM", SizeBytes: 1})
+		inst.command = func(name string, args ...string) ([]byte, error) {
+			if name == "sfdisk" {
+				return []byte("busy"), errors.New("exit status 1")
+			}
+			return nil, nil
+		}
+		Expect(inst.ResetElemental(e3Config(), register.State{}, elementalv1.NetworkConfig{})).To(MatchError(ContainSubstring("removing partition 3 of /dev/nvme0n1")))
+		Expect(runner.resets).To(Equal(2))
 	})
 
 	It("reports an installer failure and still removes the hook", func() {

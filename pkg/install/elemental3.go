@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -117,6 +118,16 @@ type elemental3Installer struct {
 	helpers *installer
 	// self is the elemental-register binary the hook installs; empty: the running executable.
 	self string
+	// command runs a system command (wipefs, sfdisk, ...); nil: the real one.
+	command func(name string, args ...string) ([]byte, error)
+}
+
+func (i *elemental3Installer) run(name string, args ...string) ([]byte, error) {
+	if i.command != nil {
+		return i.command(name, args...)
+	}
+	log.Debugf("running: %s %s", name, strings.Join(args, " "))
+	return exec.Command(name, args...).CombinedOutput()
 }
 
 func (i *elemental3Installer) InstallElemental(config elementalv1.Config, state register.State, networkConfig elementalv1.NetworkConfig) error {
@@ -181,6 +192,13 @@ func (i *elemental3Installer) ResetElemental(config elementalv1.Config, state re
 					log.Warningf("removing reset description: %s", err)
 				}
 			}()
+		}
+		used := description
+		if used == "" {
+			used = Elemental3LiveInstallDesc
+		}
+		if err := i.removeResetPartitions(used); err != nil {
+			return err
 		}
 		return i.runner.Reset(elementalcli.Elemental3Install{
 			ConfigScript: hook,
@@ -300,22 +318,79 @@ func (i *elemental3Installer) resetDescription() (string, error) {
 	return Elemental3HookDescription, nil
 }
 
-// partitionSizeMiB returns the size in MiB of the partition with the given partition UUID or, when none has it,
-// with the given label (partition or file system label); false when there is none.
-func (i *elemental3Installer) partitionSizeMiB(uuid, label string) (uint64, bool) {
+// removeResetPartitions removes from the disk the partitions the reset creates again: every partition of the
+// description except the EFI and the recovery partition (the system partition of the installed OS). The installer's
+// reset only creates partitions that are missing and formats only those (systemd-repart), then creates the system
+// partition's btrfs subvolumes, which fails on the old file system ("creating subvolume .../@", L87): its reset is
+// written for a disk image's first boot, which has no system partition yet. A partition not found on the disk is
+// left as it is.
+func (i *elemental3Installer) removeResetPartitions(descriptionPath string) error {
+	data, err := i.fs.ReadFile(descriptionPath)
+	if err != nil {
+		return fmt.Errorf("reading reset description '%s': %w", descriptionPath, err)
+	}
+	var d struct {
+		Disks []struct {
+			Partitions []struct {
+				Role  string `yaml:"role"`
+				Label string `yaml:"label"`
+				UUID  string `yaml:"uuid"`
+			} `yaml:"partitions"`
+		} `yaml:"disks"`
+	}
+	if err := yaml.Unmarshal(data, &d); err != nil {
+		return fmt.Errorf("parsing reset description '%s': %w", descriptionPath, err)
+	}
+	for _, disk := range d.Disks {
+		for _, part := range disk.Partitions {
+			if part.Role == "efi" || part.Role == "recovery" {
+				continue
+			}
+			dev, p := i.findPartition(part.UUID, part.Label)
+			if p == nil {
+				continue
+			}
+			num := strings.TrimLeft(p.Name[len(strings.TrimRight(p.Name, "0123456789")):], "0")
+			if num == "" {
+				return fmt.Errorf("partition %s: no partition number", p.Name)
+			}
+			log.Infof("Removing partition /dev/%s (%s, role %s): the reset creates it again", p.Name, part.Label, part.Role)
+			if out, err := i.run("wipefs", "--all", "/dev/"+p.Name); err != nil {
+				return fmt.Errorf("wiping /dev/%s: %w: %s", p.Name, err, out)
+			}
+			if out, err := i.run("sfdisk", "--delete", "/dev/"+dev, num); err != nil {
+				return fmt.Errorf("removing partition %s of /dev/%s: %w: %s", num, dev, err, out)
+			}
+			_, _ = i.run("partx", "-u", "/dev/"+dev)
+			_, _ = i.run("udevadm", "settle")
+		}
+	}
+	return nil
+}
+
+// findPartition returns the disk name and the partition with the given partition UUID or, when none has it, with
+// the given label (partition or file system label); nil when there is none.
+func (i *elemental3Installer) findPartition(uuid, label string) (string, *block.Partition) {
 	var byLabel *block.Partition
+	var byLabelDisk string
 	for _, d := range i.disks {
 		for _, p := range d.Partitions {
 			if uuid != "" && strings.EqualFold(p.UUID, uuid) {
-				return p.SizeBytes / (1024 * 1024), true
+				return d.Name, p
 			}
 			if byLabel == nil && label != "" && (p.Label == label || p.FilesystemLabel == label) {
-				byLabel = p
+				byLabel, byLabelDisk = p, d.Name
 			}
 		}
 	}
-	if byLabel != nil {
-		return byLabel.SizeBytes / (1024 * 1024), true
+	return byLabelDisk, byLabel
+}
+
+// partitionSizeMiB returns the size in MiB of the partition with the given partition UUID or, when none has it,
+// with the given label (partition or file system label); false when there is none.
+func (i *elemental3Installer) partitionSizeMiB(uuid, label string) (uint64, bool) {
+	if _, p := i.findPartition(uuid, label); p != nil {
+		return p.SizeBytes / (1024 * 1024), true
 	}
 	return 0, false
 }
