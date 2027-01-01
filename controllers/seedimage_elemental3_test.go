@@ -294,10 +294,12 @@ var _ = Describe("Elemental 3 live script", Label("elemental3"), func() {
 		unit := read("etc/systemd/system/" + elemental3ResetUnit)
 		Expect(unit).To(ContainSubstring("\nExecStart=/usr/local/bin/elemental-register --debug --reset --installer elemental3 --config-path /run/initramfs/live/elemental/registration.yaml\n"))
 		Expect(unit).To(ContainSubstring("\nExecCondition=/bin/sh /usr/local/bin/elemental-reset-request check\n"))
-		Expect(unit).To(ContainSubstring("\nExecStartPost=/bin/sh /usr/local/bin/elemental-reset-request clear\n"))
+		Expect(unit).To(ContainSubstring("\nExecStartPost=/bin/sh /usr/local/bin/elemental-reset-request clear\nExecStartPost=/usr/bin/systemctl --no-block reboot\n"),
+			"the reboot follows a reset that ran, after the request is cleared")
 		Expect(unit).ToNot(MatchRegexp(`(?m)^Exec[A-Za-z]*=/run/`))
 		Expect(unit).To(ContainSubstring("\nExecStartPre=-/usr/sbin/restorecon /usr/local/bin/elemental-register\nExecStart=/usr/local/bin/elemental-register "))
-		Expect(unit).To(ContainSubstring("OnSuccess=reboot.target"))
+		Expect(unit).ToNot(ContainSubstring("OnSuccess="),
+			"systemd triggers OnSuccess= also when ExecCondition= skips the unit: a recovery boot by hand would reboot at once (L87)")
 		Expect(read("etc/systemd/system/getty@tty1.service.d/override.conf")).To(ContainSubstring("--unit " + elemental3ResetUnit))
 		log, _ := os.ReadFile(systemctlLog)
 		Expect(string(log)).To(Equal("mask elemental-autoinstall.service\nenable "+elemental3OnceUnit+"\nenable "+elemental3ResetUnit+"\n"),

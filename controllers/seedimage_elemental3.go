@@ -127,8 +127,13 @@ umount "$mnt" || true
 exit "$rc"
 END_OF_HELPER
   chmod 0755 "$r$bin/elemental-reset-request"
+  # No OnSuccess=reboot.target here: when ExecCondition= fails (no request: a recovery boot by hand) systemd skips the
+  # unit and still triggers its OnSuccess= dependencies, so the recovery system would reboot at once (L87). The reboot
+  # follows the reset itself instead; ExecStartPost= runs only when ExecStart= succeeded.
   extra="ExecCondition=/bin/sh $bin/elemental-reset-request check
-ExecStartPost=/bin/sh $bin/elemental-reset-request clear"
+ExecStartPost=/bin/sh $bin/elemental-reset-request clear
+ExecStartPost=/usr/bin/systemctl --no-block reboot"
+  onsuccess=""
   description="Elemental reset requested by the Elemental operator"
   # The reset plan boots the recovery system once (grub2-editenv set next_entry=recovery); the boot loader
   # configuration that published installer media write clears next_entry in another environment block than the one
@@ -153,6 +158,7 @@ else
   mode="--install"
   extra=""
   after=""
+  onsuccess="OnSuccess=reboot.target"
   description="Elemental registration and installation"
 fi
 
@@ -170,7 +176,7 @@ Description=$description
 Wants=network-online.target
 After=network-online.target$after
 ConditionPathExists=$live/elemental/registration.yaml
-OnSuccess=reboot.target
+$onsuccess
 StartLimitIntervalSec=1800
 StartLimitBurst=30
 
